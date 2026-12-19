@@ -1,4 +1,5 @@
 const trimTrailingSlash = value => value.replace(/\/+$/, "");
+// HomeBox v0.26.2's DetailsMixin sets description.MaxLen(1000). Ent counts UTF-8 bytes.
 const HOMEBOX_DESCRIPTION_BYTES = 1000;
 
 export function truncateUtf8(value, maxBytes = HOMEBOX_DESCRIPTION_BYTES) {
