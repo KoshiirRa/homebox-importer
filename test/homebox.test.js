@@ -4,6 +4,8 @@ import { HomeboxClient, truncateUtf8 } from "../src/homebox.js";
 
 test("bounds HomeBox descriptions by UTF-8 bytes without splitting characters", () => {
   assert.equal(truncateUtf8("Short description"), "Short description");
+  const exactLimit = "😀".repeat(250);
+  assert.equal(truncateUtf8(exactLimit), exactLimit);
   const accented = truncateUtf8("é".repeat(600));
   assert.equal(accented, "é".repeat(500));
   assert.equal(Buffer.byteLength(accented, "utf8"), 1000);

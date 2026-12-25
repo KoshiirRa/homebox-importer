@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { createApp } from "../src/app.js";
+import { lookupBook } from "../src/books.js";
+import { HomeboxClient } from "../src/homebox.js";
 import { OperationalError } from "../src/operational-errors.js";
 
 test("classifies lookup failures and emits exactly one terminal event", async t => {
@@ -185,6 +187,76 @@ test("imports a scanned book when provider metadata omits its ISBN", async t => 
   assert.equal(logLines[1].identifier, "9780786965595");
   assert.equal(logLines[1].identifierProvenance, "scan");
 });
+
+for (const { provider, description, expected } of [
+  { provider: "Google Books", description: "é".repeat(600), expected: "é".repeat(500) },
+  { provider: "Hardcover", description: `${"a".repeat(997)}😀 Extra text`, expected: "a".repeat(997) }
+]) {
+  test(`imports an overlong ${provider} description within HomeBox's byte limit`, async t => {
+    const isbn = "9780000000002";
+    const title = "A Catalogue of Clouds";
+    const author = "A. Fiction";
+    const publisher = "Cloud Press";
+    const publishedDate = "2020-04-01";
+    const providerFetch = async url => {
+      switch (new URL(url).hostname) {
+        case "www.googleapis.com":
+          return Response.json({ items: provider === "Google Books" ? [{ id: "clouds", volumeInfo: {
+            title, authors: [author], publisher, publishedDate, description,
+            industryIdentifiers: [{ type: "ISBN_13", identifier: isbn }]
+          } }] : [] });
+        case "openlibrary.org":
+          return Response.json({});
+        case "api.hardcover.app":
+          return Response.json({ data: { editions: [{
+            id: 1, title, isbn_13: isbn, release_date: publishedDate, publisher: { name: publisher },
+            book: { description, contributions: [{ author: { name: author } }] }
+          }] } });
+        default:
+          return new Response(null, { status: 404 });
+      }
+    };
+    const writes = [];
+    const homebox = new HomeboxClient({ baseUrl: "http://homebox.test", fetchImpl: async (url, options) => {
+      if (url.endsWith("/api/v1/entity-types")) return Response.json([]);
+      const body = JSON.parse(options.body);
+      writes.push({ path: new URL(url).pathname, method: options.method, body });
+      if (Buffer.byteLength(body.description, "utf8") > 1000) return new Response(null, { status: 400 });
+      return Response.json({ id: "book-id", tags: [] }, { status: options.method === "POST" ? 201 : 200 });
+    } });
+    const bookLookup = value => lookupBook(value, providerFetch, {
+      hardcoverApiToken: provider === "Hardcover" ? "test-token" : ""
+    });
+    const logger = { info: () => {} };
+    const server = createApp({ homebox, bookLookup, logger }).listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    t.after(() => server.close());
+    const base = `http://127.0.0.1:${server.address().port}`;
+
+    const lookup = await fetch(`${base}/api/lookup/${isbn}`);
+    assert.equal(lookup.status, 200);
+    const [book] = await lookup.json();
+    assert.equal(book.provider, provider);
+    assert.equal(book.description, description);
+    const response = await fetch(`${base}/api/import/books`, {
+      method: "POST", headers: { "content-type": "application/json" },
+      body: JSON.stringify({ parentId: "box-id", book })
+    });
+    assert.equal(response.status, 201);
+    assert.deepEqual(writes.map(({ method, path }) => [method, path]), [
+      ["POST", "/api/v1/entities"], ["PUT", "/api/v1/entities/book-id"]
+    ]);
+    for (const { body } of writes) {
+      assert.equal(body.description, expected);
+      assert.equal(body.name, title);
+    }
+    const update = writes[1].body;
+    assert.equal(update.manufacturer, publisher);
+    assert.ok(update.notes.includes(`Released: ${publishedDate}`));
+    assert.equal(update.fields.find(field => field.name === "Creators").textValue, author);
+    assert.equal(update.fields.find(field => field.name === "ISBN").textValue, isbn);
+  });
+}
 
 test("blocks conflicting provider ISBNs and logs the failed import", async t => {
   const events = [];
