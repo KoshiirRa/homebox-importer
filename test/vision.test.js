@@ -264,3 +264,56 @@ test("requires server-side Vision configuration", async () => {
     /Cover scanning is not configured/
   );
 });
+
+test("distinguishes a Vision outage, invalid annotation, and a readable response with no text", async () => {
+  const cases = [
+    [() => new Response(null, { status: 429 }), "provider_unavailable", "unavailable"],
+    [() => new Response("not JSON"), "provider_unavailable", "invalid_response"],
+    [() => Response.json({ responses: [{ fullTextAnnotation: { pages: [null] } }] }), "provider_unavailable", "invalid_response"],
+    [() => Response.json({ responses: [{}] }), "cover_no_text", "no_text"]
+  ];
+  for (const [response, code, outcome] of cases) {
+    await assert.rejects(
+      () => lookupBookCover("data:image/png;base64,aGVsbG8=", "", async () => response(), { apiKey: "test-key" }),
+      { code, attempts: [{ provider: "Google Cloud Vision", outcome }] }
+    );
+  }
+});
+
+test("keeps the OCR manual draft when every catalog lookup fails", async () => {
+  const fakeFetch = async url => {
+    const host = new URL(url).hostname;
+    if (host === "vision.googleapis.com") {
+      return Response.json({ responses: [{ fullTextAnnotation: { text: "Example Book" } }] });
+    }
+    if (host === "www.googleapis.com") return Response.json({ items: [null] });
+    throw new TypeError("offline");
+  };
+  await assert.rejects(
+    () => lookupBookCover("data:image/png;base64,aGVsbG8=", "", fakeFetch, { apiKey: "test-key" }),
+    error => error.code === "provider_unavailable"
+      && error.details.draft.title === "Example Book"
+      && error.attempts.some(attempt => attempt.provider === "Google Books" && attempt.outcome === "invalid_response")
+      && error.attempts.some(attempt => attempt.provider === "Open Library" && attempt.outcome === "unavailable")
+  );
+});
+
+test("continues through Gemini and Open Library when Vision and Google Books fail", async () => {
+  const fakeFetch = async url => {
+    switch (new URL(url).hostname) {
+      case "vision.googleapis.com": return new Response(null, { status: 503 });
+      case "generativelanguage.googleapis.com":
+        return Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({
+          title: "Example Book", authors: ["Test Author"], confidence: { title: .95 }
+        }) }] } }] });
+      case "www.googleapis.com": return Response.json({ items: [{ volumeInfo: { authors: {} } }] });
+      default: return Response.json({ docs: [{ title: "Example Book", author_name: ["Test Author"] }] });
+    }
+  };
+  const result = await lookupBookCover("data:image/png;base64,aGVsbG8=", "", fakeFetch, {
+    apiKey: "test-key", geminiApiKey: "test-key"
+  });
+  assert.equal(result.draft.source, "gemini");
+  assert.equal(result.matches[0].provider, "Open Library cover search");
+  assert.equal(result.matches[0].title, "Example Book");
+});

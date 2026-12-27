@@ -474,9 +474,11 @@ export function initClient({
       message(outcome.message, outcome.kind);
     } catch (error) {
       if (error?.name === "AbortError" || !workflowRequests.isCurrent(requestId)) return;
-      if (error.code === "cover_no_match" && error.draft) {
+      if ((error.code === "cover_no_match" || error.code === "provider_unavailable") && error.draft) {
+        const unavailable = error.code === "provider_unavailable";
         showRecognizedCoverText(error.text);
-        renderManualDraft(coverContext.isbn, true, error.draft, "manual_after_cover_no_match");
+        renderManualDraft(coverContext.isbn, true, error.draft, unavailable ? "manual_after_provider_unavailable" : "manual_after_cover_no_match");
+        if (unavailable) return coverMessage("Catalog providers could not complete the lookup. Review the cover suggestions below.");
         return coverMessage(error.draft.source === "gemini"
           ? "AI-assisted cover metadata was extracted, but no trustworthy catalog match survived. Review the suggestions below."
           : "Readable cover text was found, but no trustworthy catalog match survived. Review the OCR suggestions below.");
@@ -514,16 +516,22 @@ export function initClient({
       message(`${found.length} metadata match${found.length === 1 ? "" : "es"} found.`, "success");
     } catch (error) {
       if (error?.name === "AbortError" || !workflowRequests.isCurrent(requestId)) return;
-      if (error.code === "provider_no_match" && parsed?.kind === "book") {
-        renderManualDraft(coverContext.isbn, true, null, "manual_after_no_match");
-        elements.coverFallback.hidden = !coverLookupAvailable;
-        return message(coverLookupAvailable
-          ? "No barcode match found. Scan the cover or enter the missing details below."
-          : "No public book match found. Enter the missing details below.");
-      }
-      if (error.code === "provider_no_match") {
-        renderManualDraft(parsed?.identifier || scannedBarcode, false, null, "manual_after_no_match");
-        return message("No public product match found. Enter the item details below.");
+      const unavailable = error.code === "provider_unavailable";
+      if (parsed && (unavailable || error.code === "provider_no_match")) {
+        const provenance = unavailable ? "manual_after_provider_unavailable" : "manual_after_no_match";
+        const isBook = parsed.kind === "book";
+        renderManualDraft(isBook ? coverContext.isbn : parsed.identifier, isBook, null, provenance);
+        if (isBook) elements.coverFallback.hidden = !coverLookupAvailable;
+        if (unavailable) {
+          return message(isBook && coverLookupAvailable
+            ? "Metadata providers are temporarily unavailable. Scan the cover or enter the book details below."
+            : "Metadata providers are temporarily unavailable. Enter the details below.");
+        }
+        return message(isBook
+          ? (coverLookupAvailable
+            ? "No barcode match found. Scan the cover or enter the missing details below."
+            : "No public book match found. Enter the missing details below.")
+          : "No public product match found. Enter the item details below.");
       }
       message(error.message, "error");
     }

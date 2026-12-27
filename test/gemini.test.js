@@ -52,7 +52,7 @@ test("fails safely for transport, HTTP, malformed JSON, and invalid metadata", a
   const http = await extractGeminiBookMetadata("aA==", async () => new Response("rate limited", { status: 429 }), { apiKey: "key" });
   assert.equal(http.attempt.outcome, "unavailable");
   const malformed = await extractGeminiBookMetadata("aA==", async () => Response.json({ candidates: [{ content: { parts: [{ text: "not-json" }] } }] }), { apiKey: "key" });
-  assert.equal(malformed.attempt.outcome, "invalid");
-  const invalid = await extractGeminiBookMetadata("aA==", async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ ...validMetadata, title: "" }) }] } }] }), { apiKey: "key" });
-  assert.equal(invalid.attempt.outcome, "invalid");
+  assert.equal(malformed.attempt.outcome, "invalid_response");
+  const noText = await extractGeminiBookMetadata("aA==", async () => Response.json({ candidates: [{ content: { parts: [{ text: JSON.stringify({ ...validMetadata, title: "" }) }] } }] }), { apiKey: "key" });
+  assert.equal(noText.attempt.outcome, "no_text");
 });

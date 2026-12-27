@@ -1,3 +1,4 @@
+import { attemptProvider } from "./provider-lookup.js";
 import { isValidIsbn, normalizeIsbn } from "./isbn.js";
 
 const SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
@@ -50,40 +51,32 @@ function braveMatch(result, isbn) {
   };
 }
 
-async function request(fetchImpl, apiKey, query) {
+async function request(fetchImpl, apiKey, query, map, attempts) {
   const url = new URL(SEARCH_URL);
   url.searchParams.set("q", query);
   url.searchParams.set("count", "10");
   url.searchParams.set("country", "us");
   url.searchParams.set("search_lang", "en");
-  try {
-    const response = await fetchImpl(url, {
-      headers: {
-        accept: "application/json",
-        "x-subscription-token": apiKey
-      }
-    });
-    if (!response?.ok) return [];
-    const data = await response.json();
-    return data.web?.results ?? [];
-  } catch {
-    return [];
-  }
+  const result = await attemptProvider("Brave Search", () => fetchImpl(url, {
+    headers: { accept: "application/json", "x-subscription-token": apiKey }
+  }), data => map(data.web === undefined && data.type === "search" ? [] : data.web.results));
+  attempts.push(result.attempt);
+  return result.value ?? [];
 }
 
-export async function searchBraveBooks({ isbn: isbnValue = "", text = "" }, fetchImpl = fetch, { apiKey = "" } = {}) {
+export async function searchBraveBooks({ isbn: isbnValue = "", text = "" }, fetchImpl = fetch, { apiKey = "", attempts = [] } = {}) {
   if (!apiKey) return [];
   const isbn = normalizeIsbn(isbnValue);
   if (isValidIsbn(isbn)) {
-    const exact = (await request(fetchImpl, apiKey, `"${isbn}"`))
+    const exact = await request(fetchImpl, apiKey, `"${isbn}"`, results => results
       .map(result => braveMatch(result, isbn))
-      .filter(book => book.isbn === isbn);
+      .filter(book => book.isbn === isbn), attempts);
     if (exact.length) return exact;
   }
 
   const query = String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (!query) return [];
-  return (await request(fetchImpl, apiKey, `"${query}"`))
+  return request(fetchImpl, apiKey, `"${query}"`, results => results
     .filter(result => titleSimilarity(query, result.title) >= 0.7)
-    .map(result => braveMatch(result, isbn));
+    .map(result => braveMatch(result, isbn)), attempts);
 }
