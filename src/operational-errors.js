@@ -1,8 +1,8 @@
 import { randomUUID } from "node:crypto";
 
 export const FAILURE_CODES = new Set([
-  "invalid_identifier", "provider_no_match", "provider_unavailable",
-  "cover_no_text", "cover_no_match", "homebox_failure"
+  "invalid_identifier", "invalid_input", "provider_no_match", "provider_unavailable",
+  "cover_no_text", "cover_no_match", "homebox_failure", "import_incomplete"
 ]);
 
 export class OperationalError extends Error {

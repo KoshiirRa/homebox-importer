@@ -1,6 +1,7 @@
 import { BrowserMultiFormatReader } from "@zxing/browser";
 import { isBookCandidate } from "./candidate.js";
 import { canScanCoverInstead, coverFallbackIdentifier, coverOutcome, metadataSource } from "./cover-status.js";
+import { createImportSubmissionGuard, parseStrictQuantityInput, partialImportMessage } from "./import-submission.js";
 
 const elements = {
   status: document.querySelector("#status"), location: document.querySelector("#location"),
@@ -18,6 +19,7 @@ let coverLookupAvailable = false;
 let manualProvenance = "manual_after_no_match";
 let identifierlessBook = false;
 let coverLookupIdentifier = "";
+const importGuard = createImportSubmissionGuard();
 
 function destinationFromQr(value) {
   try {
@@ -111,8 +113,11 @@ function renderMatches() {
     actions.className = "match-actions";
     const button = document.createElement("button");
     button.type = "button";
-    button.textContent = "Add to selected box";
-    button.addEventListener("click", () => importMatch(index));
+    button.dataset.importAction = "true";
+    button.dataset.defaultLabel = "Add to selected box";
+    button.textContent = button.dataset.defaultLabel;
+    button.disabled = importGuard.isInFlight();
+    button.addEventListener("click", () => importMatch(index, button));
     actions.append(button);
     if (canScanCoverInstead(item, coverLookupAvailable)) {
       const coverButton = document.createElement("button");
@@ -225,6 +230,7 @@ function renderManualDraft(barcode, isBook = false, draft = null, provenance = "
     fields.append(suggestion);
   }
   const titleInput = addTextField(fields, draft ? "Title (cover suggestion)" : "Title", item.title, value => { item.title = value.trim(); }, true);
+  let quantityInput = null;
   if (isBook) {
     addTextField(fields, draft ? "Subtitle (cover suggestion)" : "Subtitle", item.subtitle, value => { item.subtitle = value.trim(); });
     addTextField(fields, draft ? "Author(s), separated by commas (cover suggestion)" : "Author(s), separated by commas", item.authors.join(", "), value => {
@@ -252,21 +258,36 @@ function renderManualDraft(barcode, isBook = false, draft = null, provenance = "
       item.creators = value.split(",").map(creator => creator.trim()).filter(Boolean);
     });
     addTextField(fields, "Publisher or manufacturer", "", value => { item.manufacturer = value.trim(); });
-    const quantityInput = addTextField(fields, "Quantity", "1", value => {
-      item.quantity = Math.max(1, Number.parseInt(value, 10) || 1);
+    quantityInput = addTextField(fields, "Quantity", "1", value => {
+      const parsed = parseStrictQuantityInput(value);
+      item.quantity = parsed.ok ? parsed.value : value;
     });
     quantityInput.type = "number";
     quantityInput.min = "1";
+    quantityInput.step = "1";
+    quantityInput.inputMode = "numeric";
   }
   const button = document.createElement("button");
   button.type = "button";
-  button.textContent = `Add ${isBook ? "book" : "item"} to selected box`;
+  button.dataset.importAction = "true";
+  button.dataset.defaultLabel = `Add ${isBook ? "book" : "item"} to selected box`;
+  button.textContent = button.dataset.defaultLabel;
+  button.disabled = importGuard.isInFlight();
   button.addEventListener("click", () => {
+    if (importGuard.isInFlight()) return;
     if (!item.title) {
       titleInput.focus();
       return message(`Enter the ${isBook ? "book" : "item"} title before adding it.`, "error");
     }
-    importMatch(matchIndex);
+    if (quantityInput) {
+      const parsedQuantity = parseStrictQuantityInput(quantityInput.value);
+      if (!parsedQuantity.ok) {
+        quantityInput.focus();
+        return message(parsedQuantity.error, "error");
+      }
+      item.quantity = parsedQuantity.value;
+    }
+    importMatch(matchIndex, button);
   });
   fields.append(button);
   card.append(placeholder, fields);
@@ -359,23 +380,58 @@ async function lookup() {
   }
 }
 
-async function importMatch(index) {
+function setImportButtonsLocked(locked, activeButton = null) {
+  for (const button of elements.results.querySelectorAll("button[data-import-action]")) {
+    if (button.dataset.partiallyCreated === "true") {
+      button.disabled = true;
+      continue;
+    }
+    button.disabled = locked;
+    if (!locked && button.dataset.defaultLabel) {
+      button.textContent = button.dataset.defaultLabel;
+      button.removeAttribute("aria-busy");
+    }
+  }
+  if (locked && activeButton) {
+    activeButton.setAttribute("aria-busy", "true");
+    activeButton.textContent = "Adding…";
+  }
+}
+
+async function importMatch(index, triggerButton = null) {
+  if (importGuard.isInFlight()) return;
   if (!elements.location.value) return message("Select a destination box first.", "error");
   const item = matches[index];
+  if (!item) return;
   const isBook = isBookCandidate(item);
-  message(`Adding ${isBook ? "book" : item.mediaType?.toLowerCase() || "item"} to HomeBox…`);
-  try {
-    const entity = await jsonRequest(isBook ? "/api/import/books" : "/api/import/items", {
-      method: "POST", headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(isBook
-        ? { book: item, parentId: elements.location.value }
-        : { item, parentId: elements.location.value })
-    });
-    message(`Added “${entity.name}” to HomeBox.`, "success");
-    elements.barcode.value = "";
-    matches = [];
-    renderMatches();
-  } catch (error) { message(error.message, "error"); }
+  await importGuard.run(async () => {
+    message(`Adding ${isBook ? "book" : item.mediaType?.toLowerCase() || "item"} to HomeBox…`);
+    try {
+      const entity = await jsonRequest(isBook ? "/api/import/books" : "/api/import/items", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(isBook
+          ? { book: item, parentId: elements.location.value }
+          : { item, parentId: elements.location.value })
+      });
+      if (entity?.partial) {
+        if (triggerButton) {
+          triggerButton.dataset.partiallyCreated = "true";
+          triggerButton.disabled = true;
+          triggerButton.removeAttribute("aria-busy");
+          triggerButton.textContent = "Created (details incomplete)";
+        }
+        message(partialImportMessage(entity), "error");
+        return;
+      }
+      message(`Added “${entity.name}” to HomeBox.`, "success");
+      elements.barcode.value = "";
+      matches = [];
+      renderMatches();
+    } catch (error) { message(error.message, "error"); }
+  }, {
+    onLock: () => setImportButtonsLocked(true, triggerButton),
+    onUnlock: () => setImportButtonsLocked(false, triggerButton)
+  });
 }
 
 function startIdentifierlessBook() {

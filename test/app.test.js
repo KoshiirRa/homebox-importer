@@ -5,6 +5,11 @@ import { lookupBook } from "../src/books.js";
 import { HomeboxClient } from "../src/homebox.js";
 import { OperationalError } from "../src/operational-errors.js";
 
+const BOX_ID = "11111111-1111-4111-8111-111111111111";
+const RECORDS_ID = "22222222-2222-4222-8222-222222222222";
+const BOOK_ID = "33333333-3333-4333-8333-333333333333";
+const ITEM_ID = "44444444-4444-4444-8444-444444444444";
+
 test("classifies lookup failures and emits exactly one terminal event", async t => {
   const lines = [];
   const logger = { info: line => lines.push(JSON.parse(line)), error: () => {} };
@@ -59,14 +64,14 @@ test("serves the browser workflow through HTTP routes", async t => {
   const logger = { info: line => logLines.push(line) };
   const homebox = {
     status: async () => ({ health: true, build: { version: "v-test" } }),
-    locations: async () => [{ id: "box-id", name: "Test Box", path: "Storage → Test Box" }],
+    locations: async () => [{ id: BOX_ID, name: "Test Box", path: "Storage → Test Box" }],
     labelDestinations: async () => [
-      { id: "box-id", name: "Test Box", path: "Storage → Test Box", isLocation: true },
-      { id: "records-id", name: "Uninventoried Records", path: "Storage → Uninventoried Records", isLocation: false }
+      { id: BOX_ID, name: "Test Box", path: "Storage → Test Box", isLocation: true },
+      { id: RECORDS_ID, name: "Uninventoried Records", path: "Storage → Uninventoried Records", isLocation: false }
     ],
-    boxContents: async id => ({ box: { id, name: "Test Box", assetId: "BOX-001" }, items: [{ id: "item-1", name: "Test Drill", quantity: 2 }] }),
-    createBook: async book => ({ id: "book-id", assetId: "BOOK-001", name: book.title, parent: { id: book.parentId, name: "Test Box" }, quantity: 1 }),
-    createInventoryItem: async item => ({ id: "item-id", assetId: "ITEM-001", name: item.title, parent: { id: item.parentId, name: "Test Box" }, quantity: item.quantity })
+    boxContents: async id => ({ box: { id, name: "Test Box", assetId: "BOX-001" }, items: [{ id: ITEM_ID, name: "Test Drill", quantity: 2 }] }),
+    createBook: async book => ({ id: BOOK_ID, assetId: "BOOK-001", name: book.title, parent: { id: book.parentId, name: "Test Box" }, quantity: 1 }),
+    createInventoryItem: async item => ({ id: ITEM_ID, assetId: "ITEM-001", name: item.title, parent: { id: item.parentId, name: "Test Box" }, quantity: item.quantity })
   };
   const bookLookup = async isbn => [{ provider: "Test Books", isbn, title: "Test Book", authors: ["Test Author"] }];
   const mediaLookup = async barcode => [{ provider: "Test Media", barcode, title: "Test Game", mediaType: "Video Game", quantity: 2 }];
@@ -105,7 +110,7 @@ test("serves the browser workflow through HTTP routes", async t => {
   assert.equal(locations[0].path, "Storage → Test Box");
   const labelDestinations = await (await fetch(`${base}/api/label-destinations`)).json();
   assert.equal(labelDestinations[1].name, "Uninventoried Records");
-  const box = await (await fetch(`${base}/api/boxes/box-id`)).json();
+  const box = await (await fetch(`${base}/api/boxes/${BOX_ID}`)).json();
   assert.equal(box.box.name, "Test Box");
   assert.equal(box.items[0].quantity, 2);
   const matches = await (await fetch(`${base}/api/books/9780306406157`)).json();
@@ -124,16 +129,16 @@ test("serves the browser workflow through HTTP routes", async t => {
   const response = await fetch(`${base}/api/import/books`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ parentId: "box-id", book: matches[0] })
+    body: JSON.stringify({ parentId: BOX_ID, book: matches[0] })
   });
   assert.equal(response.status, 201);
   const created = await response.json();
-  assert.equal(created.parent.id, "box-id");
+  assert.equal(created.parent.id, BOX_ID);
 
   const itemResponse = await fetch(`${base}/api/import/items`, {
     method: "POST",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ parentId: "box-id", item: mediaMatches[0] })
+    body: JSON.stringify({ parentId: BOX_ID, item: mediaMatches[0] })
   });
   assert.equal(itemResponse.status, 201);
   assert.equal((await itemResponse.json()).quantity, 2);
@@ -148,8 +153,8 @@ test("serves the browser workflow through HTTP routes", async t => {
   ]);
   assert.equal(events[0].identifier, "9780306406157");
   assert.equal(events[0].resultCount, 1);
-  assert.equal(events[3].destinationId, "box-id");
-  assert.equal(events[3].entityId, "book-id");
+  assert.equal(events[3].destinationId, BOX_ID);
+  assert.equal(events[3].entityId, BOOK_ID);
   assert.equal(events[3].assetId, "BOOK-001");
   assert.equal(events[3].provenance, "provider_candidate");
   assert.equal(events[4].quantity, 2);
@@ -165,7 +170,7 @@ test("imports a scanned book when provider metadata omits its ISBN", async t => 
   const homebox = {
     createBook: async book => {
       createdBook = book;
-      return { id: "book-id", assetId: "BOOK-008", name: book.title, quantity: 1 };
+      return { id: BOOK_ID, assetId: "BOOK-008", name: book.title, quantity: 1 };
     }
   };
   const bookLookup = async () => [{ provider: "Google Books", isbn: "", title: "A Scanned Book", authors: ["A. Writer"] }];
@@ -179,7 +184,7 @@ test("imports a scanned book when provider metadata omits its ISBN", async t => 
   assert.equal(matches[0].lookupIdentifier, "9780786965595");
   const response = await fetch(`${base}/api/import/books`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ parentId: "box-id", book: matches[0] })
+    body: JSON.stringify({ parentId: BOX_ID, book: matches[0] })
   });
   assert.equal(response.status, 201);
   assert.equal(createdBook.isbn, "9780786965595");
@@ -222,7 +227,7 @@ for (const { provider, description, expected } of [
       const body = JSON.parse(options.body);
       writes.push({ path: new URL(url).pathname, method: options.method, body });
       if (Buffer.byteLength(body.description, "utf8") > 1000) return new Response(null, { status: 400 });
-      return Response.json({ id: "book-id", tags: [] }, { status: options.method === "POST" ? 201 : 200 });
+      return Response.json({ id: BOOK_ID, tags: [] }, { status: options.method === "POST" ? 201 : 200 });
     } });
     const bookLookup = value => lookupBook(value, providerFetch, {
       hardcoverApiToken: provider === "Hardcover" ? "test-token" : ""
@@ -240,11 +245,11 @@ for (const { provider, description, expected } of [
     assert.equal(book.description, description);
     const response = await fetch(`${base}/api/import/books`, {
       method: "POST", headers: { "content-type": "application/json" },
-      body: JSON.stringify({ parentId: "box-id", book })
+      body: JSON.stringify({ parentId: BOX_ID, book })
     });
     assert.equal(response.status, 201);
     assert.deepEqual(writes.map(({ method, path }) => [method, path]), [
-      ["POST", "/api/v1/entities"], ["PUT", "/api/v1/entities/book-id"]
+      ["POST", "/api/v1/entities"], ["PUT", `/api/v1/entities/${BOOK_ID}`]
     ]);
     for (const { body } of writes) {
       assert.equal(body.description, expected);
@@ -267,7 +272,7 @@ test("blocks conflicting provider ISBNs and logs the failed import", async t => 
   t.after(() => server.close());
   const response = await fetch(`http://127.0.0.1:${server.address().port}/api/import/books`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ parentId: "box-id", book: {
+    body: JSON.stringify({ parentId: BOX_ID, book: {
       title: "Wrong Edition", mediaType: "Book", provider: "Catalog",
       isbn: "9780306406157", lookupIdentifier: "9780786965595"
     } })
@@ -287,14 +292,14 @@ test("imports a manual book without any identifier", async t => {
   const logger = { info: line => events.push(JSON.parse(line)) };
   const homebox = { createBook: async book => {
     createdBook = book;
-    return { id: "book-id", assetId: "BOOK-009", name: book.title, quantity: 1 };
+    return { id: BOOK_ID, assetId: "BOOK-009", name: book.title, quantity: 1 };
   } };
   const server = createApp({ homebox, logger }).listen(0, "127.0.0.1");
   await new Promise(resolve => server.once("listening", resolve));
   t.after(() => server.close());
   const response = await fetch(`http://127.0.0.1:${server.address().port}/api/import/books`, {
     method: "POST", headers: { "content-type": "application/json" },
-    body: JSON.stringify({ parentId: "box-id", book: {
+    body: JSON.stringify({ parentId: BOX_ID, book: {
       title: "Character Options", mediaType: "Book", provider: "Manual entry", provenance: "manual_without_identifier",
       authors: ["Rob Boyle"], publisher: "Posthuman Studios", format: "Wirebound",
       alternateIdentifierType: "DriveThruRPG Product", alternateIdentifier: "461118"
@@ -323,4 +328,193 @@ test("identifier-less cover lookup keeps catalog ISBN informational only", async
   assert.equal(result.matches[0].isbn, "");
   assert.equal(result.matches[0].lookupIdentifier, "");
   assert.equal(result.matches[0].catalogCandidateIsbn, "9780306406157");
+});
+
+test("rejects invalid import payloads and box IDs with field-specific 4xx errors and zero HomeBox writes", async t => {
+  let homeboxCalls = 0;
+  const homebox = new HomeboxClient({
+    baseUrl: "http://homebox.test",
+    fetchImpl: async () => { homeboxCalls += 1; return Response.json({}); }
+  });
+  const logger = { info: () => {}, error: () => {} };
+  const server = createApp({ homebox, logger }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const badBox = await fetch(`${base}/api/boxes/not-a-uuid`);
+  assert.equal(badBox.status, 400);
+  assert.equal((await badBox.json()).field, "id");
+
+  const cases = [
+    {
+      path: "/api/import/books",
+      body: { parentId: "not-a-uuid", book: { title: "Valid Book" } },
+      field: "parentId"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "   " } },
+      field: "title"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "A".repeat(180), subtitle: "B".repeat(100) } },
+      field: "title"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", authors: "Single String" } },
+      field: "authors"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", isbn: "not-an-isbn" } },
+      field: "isbn"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "   ", barcode: "012345678905" } },
+      field: "title"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "not-a-barcode" } },
+      field: "barcode"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", creators: "not-an-array" } },
+      field: "creators"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", quantity: 0 } },
+      field: "quantity"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", quantity: 1.5 } },
+      field: "quantity"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", quantity: "3abc" } },
+      field: "quantity"
+    }
+  ];
+
+  for (const testCase of cases) {
+    const response = await fetch(`${base}${testCase.path}`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(testCase.body)
+    });
+    const json = await response.json();
+    assert.equal(response.status, 400, `Expected 400 for ${testCase.field}`);
+    assert.equal(json.field, testCase.field);
+    assert.ok(json.error);
+    assert.match(json.correlationId, /^[0-9a-f-]{36}$/);
+  }
+  assert.equal(homeboxCalls, 0);
+});
+
+test("returns 207 partial success and logs the created entity ID when PUT fails", async t => {
+  const events = [];
+  const writes = [];
+  const logger = { info: line => events.push(JSON.parse(line)), error: () => {} };
+  const homebox = new HomeboxClient({
+    baseUrl: "http://homebox.test",
+    putRetries: 1,
+    putRetryDelayMs: 0,
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith("/api/v1/entity-types")) return Response.json([]);
+      writes.push({ method: options.method, path: new URL(url).pathname });
+      if (options.method === "POST") {
+        return Response.json({ id: BOOK_ID, assetId: "BOOK-404", name: "Partial Book", tags: [] }, { status: 201 });
+      }
+      if (options.method === "PUT") {
+        return new Response("Upstream error", { status: 502 });
+      }
+      return new Response("Not found", { status: 404 });
+    }
+  });
+  const server = createApp({ homebox, logger }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/import/books`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      parentId: BOX_ID,
+      book: { title: "Partial Book", isbn: "9780306406157", provider: "Test Books" }
+    })
+  });
+  const body = await response.json();
+  assert.equal(response.status, 207);
+  assert.equal(body.partial, true);
+  assert.equal(body.code, "import_incomplete");
+  assert.equal(body.entityId, BOOK_ID);
+  assert.equal(body.assetId, "BOOK-404");
+  assert.equal(body.destinationId, BOX_ID);
+  assert.equal(body.entity.id, BOOK_ID);
+  assert.match(body.correlationId, /^[0-9a-f-]{36}$/);
+
+  assert.deepEqual(writes, [
+    { method: "POST", path: "/api/v1/entities" },
+    { method: "PUT", path: `/api/v1/entities/${BOOK_ID}` },
+    { method: "PUT", path: `/api/v1/entities/${BOOK_ID}` }
+  ]);
+  assert.equal(events.length, 1);
+  assert.equal(events[0].event, "import.partial");
+  assert.equal(events[0].entityId, BOOK_ID);
+  assert.equal(events[0].assetId, "BOOK-404");
+  assert.equal(events[0].destinationId, BOX_ID);
+  assert.equal(events[0].failureCode, "import_incomplete");
+  assert.equal(events[0].correlationId, body.correlationId);
+});
+
+test("recovers from a transient PUT failure over HTTP without repeating POST", async t => {
+  const writes = [];
+  let putCalls = 0;
+  const logger = { info: () => {}, error: () => {} };
+  const homebox = new HomeboxClient({
+    baseUrl: "http://homebox.test",
+    putRetries: 2,
+    putRetryDelayMs: 0,
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith("/api/v1/entity-types")) return Response.json([]);
+      writes.push({ method: options.method, path: new URL(url).pathname });
+      if (options.method === "POST") {
+        return Response.json({ id: ITEM_ID, assetId: "ITEM-12", name: "Recovered Item", tags: [] }, { status: 201 });
+      }
+      if (options.method === "PUT") {
+        putCalls += 1;
+        if (putCalls === 1) return new Response("Temporary failure", { status: 503 });
+        return Response.json({ id: ITEM_ID, assetId: "ITEM-12", name: "Recovered Item", quantity: 2 });
+      }
+      return new Response("Not found", { status: 404 });
+    }
+  });
+  const server = createApp({ homebox, logger }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+
+  const response = await fetch(`http://127.0.0.1:${server.address().port}/api/import/items`, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify({
+      parentId: BOX_ID,
+      item: { title: "Recovered Item", barcode: "012345678905", quantity: 2 }
+    })
+  });
+  assert.equal(response.status, 201);
+  const body = await response.json();
+  assert.equal(body.id, ITEM_ID);
+  assert.deepEqual(writes, [
+    { method: "POST", path: "/api/v1/entities" },
+    { method: "PUT", path: `/api/v1/entities/${ITEM_ID}` },
+    { method: "PUT", path: `/api/v1/entities/${ITEM_ID}` }
+  ]);
 });

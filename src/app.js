@@ -3,6 +3,7 @@ import { fileURLToPath } from "node:url";
 import { lookupBook, normalizeIsbn } from "./books.js";
 import { isValidGtin, lookupMedia, normalizeBarcode } from "./media.js";
 import { HomeboxClient } from "./homebox.js";
+import { assertUuid, validateBookImport, validateItemImport } from "./import-validation.js";
 import { lookupBookCover } from "./vision.js";
 import { correlationId, OperationalError, safeError } from "./operational-errors.js";
 
@@ -42,15 +43,21 @@ function asBookCandidates(result, lookupIdentifier = "", identifierless = false)
   return { ...result, matches: (result.matches ?? []).map(decorate) };
 }
 
+function safeLogString(value, fallback = "unknown") {
+  if (typeof value !== "string") return fallback;
+  const trimmed = value.trim();
+  return trimmed ? trimmed.slice(0, 100) : fallback;
+}
+
 function importFailureSummary({ workflow, identifier, provider, provenance, details = {}, error, startedAt, correlationId: id }) {
   return {
     event: "import.failed", workflow, ...(identifier ? { identifier } : {}),
-    provider: provider || "unknown", provenance: provenance || "unknown",
+    provider: safeLogString(provider), provenance: safeLogString(provenance),
     ...details, failureCode: error.code || "homebox_failure", durationMs: Date.now() - startedAt, correlationId: id
   };
 }
 
-async function runImport({ response, next, logger, workflow, identifier, provider, provenance, details = () => ({}), operation }) {
+async function runImport({ response, next, logger, workflow, identifier, provider, provenance, destinationId = () => "", details = () => ({}), operation }) {
   const startedAt = Date.now();
   const id = correlationId();
   response.set("x-correlation-id", id);
@@ -58,12 +65,41 @@ async function runImport({ response, next, logger, workflow, identifier, provide
     const entity = await operation();
     emitSuccess(logger, {
       event: "import.succeeded", workflow, ...(identifier() ? { identifier: identifier() } : {}),
-      provider: provider(), provenance: provenance(), ...details(), destinationId: entity.destinationId,
+      provider: safeLogString(provider()), provenance: safeLogString(provenance()), ...details(), destinationId: entity.destinationId,
       entityId: entity.id, assetId: entity.assetId || "", quantity: Number(entity.quantity ?? 1),
       durationMs: Date.now() - startedAt, correlationId: id
     });
     response.status(201).json(entity);
   } catch (caught) {
+    if (caught instanceof OperationalError && caught.code === "import_incomplete" && caught.details?.entityId) {
+      const entity = caught.details.entity ?? { id: caught.details.entityId, assetId: caught.details.assetId || "" };
+      const destId = destinationId();
+      emitSuccess(logger, {
+        event: "import.partial",
+        workflow,
+        ...(identifier() ? { identifier: identifier() } : {}),
+        provider: safeLogString(provider()),
+        provenance: safeLogString(provenance()),
+        ...details(),
+        ...(destId ? { destinationId: destId } : {}),
+        entityId: caught.details.entityId,
+        assetId: caught.details.assetId || "",
+        failureCode: "import_incomplete",
+        durationMs: Date.now() - startedAt,
+        correlationId: id
+      });
+      response.status(207).json({
+        partial: true,
+        code: "import_incomplete",
+        error: caught.message,
+        entityId: caught.details.entityId,
+        assetId: caught.details.assetId || "",
+        ...(destId ? { destinationId: destId } : {}),
+        entity: { ...entity, ...(destId ? { destinationId: destId } : {}) },
+        correlationId: id
+      });
+      return;
+    }
     const error = caught instanceof OperationalError ? caught : new OperationalError(
       "homebox_failure", `HomeBox could not create the ${workflow === "book" ? "book" : "item"}`, { status: 502, cause: caught }
     );
@@ -115,7 +151,10 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
   });
 
   app.get("/api/boxes/:id", async (request, response, next) => {
-    try { response.json(await homebox.boxContents(request.params.id)); } catch (error) { next(error); }
+    try {
+      const boxId = assertUuid(request.params.id, "id", "Box ID");
+      response.json(await homebox.boxContents(boxId));
+    } catch (error) { next(error); }
   });
 
   app.get("/api/books/:isbn", async (request, response, next) => {
@@ -142,33 +181,40 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
 
   app.post("/api/import/books", async (request, response, next) => {
     const { book, parentId } = request.body ?? {};
-    const providerIsbn = normalizeIsbn(book?.isbn);
-    const scannedIsbn = normalizeIsbn(book?.lookupIdentifier);
-    const identifier = () => providerIsbn || scannedIsbn;
-    await runImport({ response, next, logger, workflow: "book", identifier,
-      provider: () => book?.provider || "unknown", provenance: () => book?.provenance || "provider_candidate",
-      details: () => ({ identifierProvenance: providerIsbn ? "provider" : scannedIsbn ? "scan" : "none" }),
+    let validated = null;
+    const providerIsbn = typeof book?.isbn === "string" ? normalizeIsbn(book.isbn) : "";
+    const scannedIsbn = typeof book?.lookupIdentifier === "string" ? normalizeIsbn(book.lookupIdentifier) : "";
+    const identifier = () => validated?.isbn ?? (providerIsbn || scannedIsbn);
+    await runImport({
+      response, next, logger, workflow: "book", identifier,
+      provider: () => book?.provider || "unknown",
+      provenance: () => book?.provenance || "provider_candidate",
+      destinationId: () => validated?.parentId || "",
+      details: () => ({ identifierProvenance: validated?.identifierProvenance ?? (providerIsbn ? "provider" : scannedIsbn ? "scan" : "none") }),
       operation: async () => {
-        if (!book?.title?.trim()) throw new OperationalError("invalid_identifier", "Book title is required", { status: 400 });
-        if (!parentId) throw new OperationalError("invalid_identifier", "Select a destination box or location", { status: 400 });
-        if (providerIsbn && scannedIsbn && providerIsbn !== scannedIsbn) {
-          throw new OperationalError("invalid_identifier", "The provider ISBN conflicts with the scanned ISBN; review another match or use manual entry", { status: 409 });
-        }
-        const entity = await homebox.createBook({ ...book, isbn: identifier(), parentId });
-        return { ...entity, destinationId: parentId };
-      } });
+        validated = validateBookImport({ book, parentId });
+        const { identifierProvenance: _provenance, ...bookPayload } = validated;
+        const entity = await homebox.createBook(bookPayload);
+        return { ...entity, destinationId: validated.parentId };
+      }
+    });
   });
 
   app.post("/api/import/items", async (request, response, next) => {
     const { item, parentId } = request.body ?? {};
-    await runImport({ response, next, logger, workflow: "media", identifier: () => normalizeBarcode(item?.barcode),
-      provider: () => item?.provider || "unknown", provenance: () => item?.provenance || "provider_candidate",
+    let validated = null;
+    await runImport({
+      response, next, logger, workflow: "media",
+      identifier: () => validated?.barcode ?? (typeof item?.barcode === "string" ? normalizeBarcode(item.barcode) : ""),
+      provider: () => item?.provider || "unknown",
+      provenance: () => item?.provenance || "provider_candidate",
+      destinationId: () => validated?.parentId || "",
       operation: async () => {
-        if (!item?.title || !item?.barcode) throw new OperationalError("invalid_identifier", "Item title and barcode are required", { status: 400 });
-        if (!parentId) throw new OperationalError("invalid_identifier", "Select a destination box or location", { status: 400 });
-        const entity = await homebox.createInventoryItem({ ...item, parentId });
-        return { ...entity, destinationId: parentId };
-      } });
+        validated = validateItemImport({ item, parentId });
+        const entity = await homebox.createInventoryItem(validated);
+        return { ...entity, destinationId: validated.parentId };
+      }
+    });
   });
 
   const publicDirectory = fileURLToPath(new URL("../public", import.meta.url));
