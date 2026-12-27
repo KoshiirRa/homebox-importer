@@ -1,6 +1,7 @@
 import express from "express";
 import { fileURLToPath } from "node:url";
 import { lookupBook, normalizeIsbn } from "./books.js";
+import { validatedIsbn } from "./isbn.js";
 import { isValidGtin, lookupMedia, normalizeBarcode } from "./media.js";
 import { HomeboxClient } from "./homebox.js";
 import { assertUuid, validateBookImport, validateItemImport } from "./import-validation.js";
@@ -33,10 +34,11 @@ function failureSummary({ workflow, identifier, error, startedAt, correlationId:
 }
 
 function asBookCandidates(result, lookupIdentifier = "", identifierless = false) {
+  const validatedLookupIsbn = identifierless ? "" : validatedIsbn(lookupIdentifier);
   const decorate = item => ({
     ...item,
     mediaType: "Book",
-    lookupIdentifier: identifierless ? "" : normalizeIsbn(lookupIdentifier),
+    lookupIdentifier: validatedLookupIsbn,
     ...(identifierless && item.isbn ? { catalogCandidateIsbn: item.isbn, isbn: "" } : {})
   });
   if (Array.isArray(result)) return result.map(decorate);
