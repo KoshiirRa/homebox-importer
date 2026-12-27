@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canScanCoverInstead, coverFallbackIdentifier, coverOutcome, metadataSource } from "../src/cover-status.js";
+import { canScanCoverInstead, coverFallbackIdentifier, coverOutcome, createCoverContext, metadataSource } from "../src/cover-status.js";
 
 test("cover outcome distinguishes unreadable photos", () => {
   const outcome = coverOutcome({ text: "", matches: [] });
@@ -49,4 +49,18 @@ test("cover alternative is offered for provider-backed book and UPCitemdb matche
 test("UPCitemdb cover pivots do not treat the scanned UPC as an ISBN", () => {
   assert.equal(coverFallbackIdentifier({ barcode: "071831002501", provider: "UPCitemdb" }, "071831002501"), "");
   assert.equal(coverFallbackIdentifier({ isbn: "9780425062456", provider: "Google Books" }, "9780425062456"), "9780425062456");
+  assert.equal(coverFallbackIdentifier({ provider: "Google Books" }, "071831002501"), "");
+  assert.equal(coverFallbackIdentifier({ provider: "Google Books" }, "4006381333931"), "");
+});
+
+test("cover context validates ISBNs, clears identifier-less ISBNs, and is immutable", () => {
+  const valid = createCoverContext({ isbn: "978-0-306-40615-7", identifierless: false });
+  assert.deepEqual(valid, { isbn: "9780306406157", identifierless: false });
+  assert.equal(Object.isFrozen(valid), true);
+
+  const rejectedUpc = createCoverContext({ isbn: "071831002501", identifierless: false });
+  assert.deepEqual(rejectedUpc, { isbn: "", identifierless: false });
+
+  const identifierless = createCoverContext({ isbn: "9780306406157", identifierless: true });
+  assert.deepEqual(identifierless, { isbn: "", identifierless: true });
 });

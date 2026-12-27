@@ -1,3 +1,5 @@
+import { validatedIsbn } from "./isbn.js";
+
 export function coverOutcome(result = {}) {
   const text = String(result.text ?? "").trim();
   const matchCount = Array.isArray(result.matches) ? result.matches.length : 0;
@@ -46,5 +48,13 @@ export function canScanCoverInstead(item, coverLookupAvailable) {
 }
 
 export function coverFallbackIdentifier(item, scannedIdentifier) {
-  return item?.provider === "UPCitemdb" ? "" : String(scannedIdentifier ?? "");
+  return item?.provider === "UPCitemdb" ? "" : validatedIsbn(scannedIdentifier);
+}
+
+export function createCoverContext({ isbn = "", identifierless = false } = {}) {
+  const isIdentifierless = Boolean(identifierless);
+  return Object.freeze({
+    isbn: isIdentifierless ? "" : validatedIsbn(isbn),
+    identifierless: isIdentifierless
+  });
 }

@@ -373,6 +373,26 @@ test("rejects invalid import payloads and box IDs with field-specific 4xx errors
       field: "isbn"
     },
     {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", isbn: "071831002501" } },
+      field: "isbn"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", lookupIdentifier: "071831002501" } },
+      field: "lookupIdentifier"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", isbn: "4006381333931" } },
+      field: "isbn"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", lookupIdentifier: "4006381333931" } },
+      field: "lookupIdentifier"
+    },
+    {
       path: "/api/import/items",
       body: { parentId: BOX_ID, item: { title: "   ", barcode: "012345678905" } },
       field: "title"
@@ -380,6 +400,11 @@ test("rejects invalid import payloads and box IDs with field-specific 4xx errors
     {
       path: "/api/import/items",
       body: { parentId: BOX_ID, item: { title: "Widget", barcode: "not-a-barcode" } },
+      field: "barcode"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "071831002502" } },
       field: "barcode"
     },
     {
