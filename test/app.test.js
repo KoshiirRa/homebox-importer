@@ -4,6 +4,7 @@ import { createApp } from "../src/app.js";
 import { lookupBook } from "../src/books.js";
 import { HomeboxClient } from "../src/homebox.js";
 import { OperationalError } from "../src/operational-errors.js";
+import { lookupBookCover } from "../src/vision.js";
 
 const BOX_ID = "11111111-1111-4111-8111-111111111111";
 const RECORDS_ID = "22222222-2222-4222-8222-222222222222";
@@ -192,6 +193,126 @@ test("imports a scanned book when provider metadata omits its ISBN", async t => 
   assert.equal(logLines[1].identifier, "9780786965595");
   assert.equal(logLines[1].identifierProvenance, "scan");
 });
+
+test("blocks conflicting editions reported by each structured ISBN catalog", async t => {
+  const scanned = "9780306406157";
+  const other = "9780786965595";
+  const title = "Wrong Edition";
+  const fixtures = [
+    ["Google Books", "www.googleapis.com/books/v1/volumes", { items: [{
+      id: "wrong", volumeInfo: { title, industryIdentifiers: [{ identifier: other }] }
+    }] }],
+    ["Open Library books", "openlibrary.org/api/books", { [`ISBN:${scanned}`]: { title, identifiers: { isbn_13: [other] } } }],
+    ["Open Library work", "openlibrary.org/search.json", { docs: [{ title, isbn: [other] }] }],
+    ["Open Library edition", `openlibrary.org/isbn/${scanned}.json`, { title, isbn_13: [other] }],
+    ["Hardcover", "api.hardcover.app/v1/graphql", { data: { editions: [{ id: 1, title, isbn_13: other }] } }],
+    ["ISBNdb", `api2.isbndb.com/book/${scanned}`, { book: { title, isbn13: other } }]
+  ];
+  for (const [name, path, fixture] of fixtures) {
+    await t.test(name, async t => {
+      const providerFetch = async address => {
+        const url = new URL(address);
+        if (url.hostname + url.pathname === path) return Response.json(fixture);
+        if (name === "Open Library edition" && url.pathname === "/search.json") {
+          return Response.json({ docs: [{ title, isbn: [scanned, other] }] });
+        }
+        return new Response(null, { status: 404 });
+      };
+      const { base, imports } = await startCatalogApp(t, {
+        bookLookup: value => lookupBook(value, providerFetch, { hardcoverApiToken: "test-token", isbnDbApiKey: "test-key" })
+      });
+      const lookup = await fetch(`${base}/api/books/${scanned}`);
+      assert.equal(lookup.status, 200);
+      const [book] = await lookup.json();
+      assert.equal(book.isbn, other);
+      const response = await postJson(base, "/api/import/books", { parentId: BOX_ID, book });
+      assert.equal(response.status, 409);
+      assert.match((await response.json()).error, /provider ISBN conflicts/);
+      assert.equal(imports.length, 0);
+    });
+  }
+});
+
+test("keeps richer duplicate metadata and preserves other editions of the same title", async t => {
+  const scanned = "9780306406157";
+  const other = "9780786965595";
+  const title = "A Catalogue of Clouds";
+  const description = "An illustrated guide to cloud formations.";
+  const providerFetch = async address => {
+    const url = new URL(address);
+    if (url.hostname === "www.googleapis.com") {
+      return Response.json({ items: [
+        { id: "rich", volumeInfo: { title, description, industryIdentifiers: [{ identifier: "0-306-40615-2" }] } },
+        { id: "other", volumeInfo: { title, industryIdentifiers: [{ identifier: other }] } }
+      ] });
+    }
+    if (url.pathname === "/api/books") return Response.json({ [`ISBN:${scanned}`]: { title } });
+    return new Response(null, { status: 404 });
+  };
+  const { base, imports } = await startCatalogApp(t, { bookLookup: value => lookupBook(value, providerFetch) });
+  const lookup = await fetch(`${base}/api/books/${scanned}`);
+  assert.equal(lookup.status, 200);
+  const books = await lookup.json();
+  assert.deepEqual(books.map(book => book.isbn), [scanned, other]);
+  const [book] = books;
+  assert.equal(book.provider, "Google Books");
+  const response = await postJson(base, "/api/import/books", { parentId: BOX_ID, book });
+  assert.equal(response.status, 201);
+  assert.equal(imports[0].isbn, scanned);
+  assert.equal(imports[0].description, description);
+});
+
+test("imports a cover match when the scanned ISBN is later in the Open Library work's list", async t => {
+  const scanned = "9780306406157";
+  const title = "A Catalogue of Clouds";
+  const providerFetch = async address => {
+    const url = new URL(address);
+    if (url.hostname === "vision.googleapis.com") {
+      return Response.json({ responses: [{ fullTextAnnotation: { text: title } }] });
+    }
+    if (url.hostname === "openlibrary.org") {
+      return Response.json({ docs: [{ title, isbn: ["9780786965595", "0306406152", scanned] }] });
+    }
+    return Response.json({ items: [] });
+  };
+  const { base, imports } = await startCatalogApp(t, {
+    coverLookup: (image, isbn) => lookupBookCover(image, isbn, providerFetch, { apiKey: "vision-key" })
+  });
+  const image = "data:image/jpeg;base64,aGVsbG8=";
+  const lookup = await postJson(base, "/api/books/cover", { image, barcode: scanned });
+  assert.equal(lookup.status, 200);
+  const { matches: [book] } = await lookup.json();
+  assert.equal(book.isbn, scanned);
+  assert.ok(book.matchScore >= 1000);
+  const response = await postJson(base, "/api/import/books", { parentId: BOX_ID, book });
+  assert.equal(response.status, 201);
+  assert.equal(imports[0].isbn, scanned);
+
+  // Clients with the equivalent ISBN-10 can also submit it alongside the scan.
+  const equivalent = await postJson(base, "/api/import/books", {
+    parentId: BOX_ID, book: { ...book, isbn: "0-306-40615-2" }
+  });
+  assert.equal(equivalent.status, 201);
+  assert.equal(imports.length, 2);
+});
+
+async function startCatalogApp(t, lookups) {
+  const imports = [];
+  const homebox = { createBook: async book => {
+    imports.push(book);
+    return { id: BOOK_ID };
+  } };
+  const server = createApp({ homebox, logger: { info: () => {} }, ...lookups }).listen(0, "127.0.0.1");
+  t.after(() => server.close());
+  await new Promise(resolve => server.once("listening", resolve));
+  return { base: `http://127.0.0.1:${server.address().port}`, imports };
+}
+
+function postJson(base, path, body) {
+  return fetch(base + path, {
+    method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body)
+  });
+}
 
 for (const { provider, description, expected } of [
   { provider: "Google Books", description: "é".repeat(600), expected: "é".repeat(500) },

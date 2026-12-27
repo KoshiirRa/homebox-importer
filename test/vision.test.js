@@ -96,6 +96,7 @@ test("recognizes cover text and returns reviewable catalog candidates", async ()
   assert.equal(visionRequest.url.includes("test-vision-key"), false);
   const googleBooksRequest = requests.find(request => request.url.includes("googleapis.com/books"));
   assert.equal(new URL(googleBooksRequest.url).searchParams.get("key"), "test-google-books-key");
+  assert.equal(new URL(googleBooksRequest.url).searchParams.get("q"), 'intitle:"Example Book" inauthor:"Test Author"');
 });
 
 test("uses Gemini title boundaries and metadata when Vision is not configured", async () => {
@@ -149,7 +150,7 @@ test("rejects unrelated catalog candidates that only overlap the Gemini title", 
   );
 });
 
-test("falls back to a Vision draft when Gemini is unavailable", async () => {
+test("keeps the Vision catalog match when Gemini is unavailable", async () => {
   const fakeFetch = async url => {
     const requestUrl = String(url);
     if (requestUrl.includes("vision.googleapis.com")) return Response.json({ responses: [{ fullTextAnnotation: { text: "Example Book\nTest Author" } }] });
@@ -158,13 +159,43 @@ test("falls back to a Vision draft when Gemini is unavailable", async () => {
     if (requestUrl.includes("openlibrary.org")) return Response.json({ docs: [] });
     throw new Error(`Unexpected request: ${url}`);
   };
-  await assert.rejects(
-    () => lookupBookCover("data:image/jpeg;base64,aGVsbG8=", "", fakeFetch, { apiKey: "vision-key", geminiApiKey: "gemini-key" }),
-    error => error.code === "cover_no_match"
-      && error.details?.draft?.source === "ocr"
-      && error.details.draft.title === "Example Book"
-      && error.attempts.some(attempt => attempt.provider === "Gemini cover extraction" && attempt.outcome === "unavailable")
+  const result = await lookupBookCover(
+    "data:image/jpeg;base64,aGVsbG8=", "", fakeFetch, { apiKey: "vision-key", geminiApiKey: "gemini-key" }
   );
+  assert.equal(result.draft.source, "ocr");
+  assert.equal(result.draft.title, "Example Book");
+  assert.equal(result.matches.length, 1);
+  assert.equal(result.matches[0].providerId, "book");
+});
+
+test("keeps the best duplicate cover candidate in either query order", async () => {
+  const title = "Example Book";
+  const otherLine = "Sample Essay";
+  const description = "A detailed catalog record.";
+  const matchesFor = async lines => {
+    const queries = [];
+    const providerFetch = async address => {
+      const url = new URL(address);
+      if (url.hostname === "vision.googleapis.com") {
+        return Response.json({ responses: [{ fullTextAnnotation: { text: lines.join("\n") } }] });
+      }
+      if (url.hostname === "www.googleapis.com") {
+        const query = url.searchParams.get("q");
+        queries.push(query);
+        const volumeInfo = query.startsWith(`intitle:"${title}"`) ? { title, description } : { title };
+        return Response.json({ items: [{ id: "book", volumeInfo }] });
+      }
+      return Response.json({ docs: [] });
+    };
+    const result = await lookupBookCover("data:image/jpeg;base64,aGVsbG8=", "", providerFetch, { apiKey: "vision-key" });
+    assert.ok(queries[0].startsWith(`intitle:"${lines[0]}"`));
+    return result.matches;
+  };
+  const matches = await matchesFor([title, otherLine]);
+  assert.equal(matches.length, 1);
+  assert.equal(matches[0].description, description);
+  assert.equal(matches[0].matchScore, 100);
+  assert.deepEqual(await matchesFor([otherLine, title]), matches);
 });
 
 test("rejects loose catalog matches and uses an exact-ISBN Brave result", async () => {

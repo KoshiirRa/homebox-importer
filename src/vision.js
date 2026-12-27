@@ -1,4 +1,4 @@
-import { isValidIsbn, normalizeIsbn } from "./books.js";
+import { isbn13Key, selectCatalogIsbn, validatedIsbn } from "./isbn.js";
 import { OperationalError, providerAttempt } from "./operational-errors.js";
 import { searchBraveBooks } from "./brave.js";
 import { extractGeminiBookMetadata } from "./gemini.js";
@@ -75,9 +75,10 @@ export function titleSimilarity(left, right) {
 }
 
 export function scoreCoverCandidate(candidate, query, scannedIsbn = "") {
-  const reported = normalizeIsbn(candidate.isbn);
-  const exact = Boolean(scannedIsbn && reported === scannedIsbn);
-  const conflict = Boolean(scannedIsbn && reported && reported !== scannedIsbn);
+  const scanned = isbn13Key(scannedIsbn);
+  const reported = isbn13Key(candidate.isbn);
+  const exact = Boolean(scanned && reported === scanned);
+  const conflict = Boolean(scanned && reported && reported !== scanned);
   const completeness = [candidate.authors?.length, candidate.publisher, candidate.publishedDate, candidate.coverUrl].filter(Boolean).length;
   return (exact ? 1000 : 0) + titleSimilarity(query.title, `${candidate.title} ${candidate.subtitle}`) * 100 + overlap(query.author, (candidate.authors ?? []).join(" ")) * 35 + titleSimilarity(query.title, candidate.subtitle ?? "") * 15 + completeness * 2 - (conflict ? 30 : 0);
 }
@@ -99,14 +100,14 @@ function agreesWithGemini(candidate, metadata) {
   return hasAuthorEvidence || hasPublisherEvidence || titleAgreement >= .95;
 }
 
-function googleMatch(item) {
+function googleMatch(item, scannedIsbn) {
   const info = item.volumeInfo ?? {};
-  const isbn = (info.industryIdentifiers ?? []).map(value => normalizeIsbn(value.identifier)).find(isValidIsbn) ?? "";
+  const isbn = selectCatalogIsbn((info.industryIdentifiers ?? []).map(value => value.identifier), scannedIsbn);
   return { provider: "Google Books cover search", providerId: item.id, isbn, title: info.title ?? "Untitled book", subtitle: info.subtitle ?? "", authors: info.authors ?? [], publisher: info.publisher ?? "", publishedDate: info.publishedDate ?? "", description: info.description ?? "", coverUrl: info.imageLinks?.thumbnail?.replace(/^http:/, "https:") ?? "" };
 }
 
-function openLibraryMatch(book) {
-  const isbn = (book.isbn ?? []).map(normalizeIsbn).find(isValidIsbn) ?? "";
+function openLibraryMatch(book, scannedIsbn) {
+  const isbn = selectCatalogIsbn(book.isbn ?? [], scannedIsbn);
   return { provider: "Open Library cover search", providerId: book.key ?? "", isbn, title: book.title ?? "Untitled book", subtitle: book.subtitle ?? "", authors: book.author_name ?? [], publisher: book.publisher?.[0] ?? "", publishedDate: book.first_publish_year ? String(book.first_publish_year) : "", description: "", coverUrl: book.cover_i ? `https://covers.openlibrary.org/b/id/${book.cover_i}-M.jpg` : "" };
 }
 
@@ -160,36 +161,44 @@ export async function lookupBookCover(image, barcode, fetchImpl = fetch, { apiKe
   if (gemini.attempt) attempts.push(gemini.attempt);
   const queries = mergeQueries(geminiQueries(gemini.metadata), buildCoverQueries(ocr));
   if (!queries.length) throw new OperationalError("cover_no_text", "No readable cover text was found", { status: 404, attempts });
-  const isbn = isValidIsbn(barcode) ? normalizeIsbn(barcode) : "";
+  const isbn = validatedIsbn(barcode);
   const calls = queries.flatMap(query => {
     const google = new URL("https://www.googleapis.com/books/v1/volumes");
-    google.searchParams.set("q", `intitle:${query.title}${query.author ? ` inauthor:${query.author}` : ""}`);
+    const title = query.title.replaceAll('"', "");
+    const author = query.author.replaceAll('"', "");
+    google.searchParams.set("q", `intitle:"${title}"${author ? ` inauthor:"${author}"` : ""}`);
     google.searchParams.set("maxResults", String(RESULTS_PER_QUERY));
     if (googleBooksApiKey) google.searchParams.set("key", googleBooksApiKey);
     const open = new URL("https://openlibrary.org/search.json");
     open.searchParams.set("title", query.title); if (query.author) open.searchParams.set("author", query.author);
     open.searchParams.set("fields", "key,title,subtitle,author_name,publisher,first_publish_year,cover_i,isbn"); open.searchParams.set("limit", String(RESULTS_PER_QUERY));
-    return [safeFetch(fetchImpl, google).then(responseJson).then(data => ({ query, provider: "Google Books", candidates: (data?.items ?? []).map(googleMatch), available: Boolean(data) })), safeFetch(fetchImpl, open, { headers: { "User-Agent": "HomeBox-Importer/0.1 (personal inventory application)" } }).then(responseJson).then(data => ({ query, provider: "Open Library", candidates: (data?.docs ?? []).map(openLibraryMatch), available: Boolean(data) }))];
+    return [safeFetch(fetchImpl, google).then(responseJson).then(data => ({ query, provider: "Google Books", candidates: (data?.items ?? []).map(item => googleMatch(item, isbn)), available: Boolean(data) })), safeFetch(fetchImpl, open, { headers: { "User-Agent": "HomeBox-Importer/0.1 (personal inventory application)" } }).then(responseJson).then(data => ({ query, provider: "Open Library", candidates: (data?.docs ?? []).map(book => openLibraryMatch(book, isbn)), available: Boolean(data) }))];
   });
   const results = await Promise.all(calls);
   for (const result of results) attempts.push(providerAttempt(result.provider, result.available ? (result.candidates.length ? "matched" : "no_match") : "unavailable"));
   const braveMatches = braveSearchApiKey ? await searchBraveBooks({ isbn, text: queries[0].title }, fetchImpl, { apiKey: braveSearchApiKey }) : [];
   if (braveSearchApiKey) attempts.push(providerAttempt("Brave Search", braveMatches.length ? "matched" : "no_match"));
-  const ranked = [
-    ...braveMatches.map(candidate => ({ candidate, query: queries[0], score: scoreCoverCandidate(candidate, queries[0], isbn) })),
-    ...results.flatMap(result => result.candidates.map(candidate => ({ candidate, query: result.query, score: scoreCoverCandidate(candidate, result.query, isbn) })))
-  ].sort((a, b) => b.score - a.score);
-  const unique = [...new Map(ranked.map(entry => [`${entry.candidate.isbn}|${entry.candidate.title}|${entry.candidate.authors.join(",")}`.toLowerCase(), entry])).values()];
   const geminiQuery = gemini.metadata ? geminiQueries(gemini.metadata)[0] : null;
-  const rescored = unique.map(entry => {
-    const query = geminiQuery ?? entry.query;
-    return { ...entry, query, score: scoreCoverCandidate(entry.candidate, query, isbn) };
-  }).sort((a, b) => b.score - a.score);
-  const matches = rescored.filter(entry => {
-    const exactIsbn = Boolean(isbn && normalizeIsbn(entry.candidate.isbn) === isbn);
-    return (exactIsbn || (titleSimilarity(entry.query.title, `${entry.candidate.title} ${entry.candidate.subtitle}`) >= .7
-      && agreesWithGemini(entry.candidate, gemini.metadata))) && entry.score >= 65;
-  }).map(entry => ({ ...entry.candidate, matchScore: Math.round(entry.score) })).slice(0, 8);
+  const scannedKey = isbn13Key(isbn);
+  const ranked = [...results, { query: queries[0], candidates: braveMatches }]
+    .flatMap(result => result.candidates.map(candidate => {
+      const query = geminiQuery ?? result.query;
+      return { candidate, query, score: scoreCoverCandidate(candidate, query, isbn) };
+    }))
+    .filter(({ candidate, query, score }) => score >= 65 && (
+      (scannedKey && isbn13Key(candidate.isbn) === scannedKey)
+      || (titleSimilarity(query.title, `${candidate.title} ${candidate.subtitle}`) >= .7
+        && agreesWithGemini(candidate, gemini.metadata))
+    ))
+    .sort((a, b) => b.score - a.score
+      || b.candidate.description.length - a.candidate.description.length
+      || JSON.stringify(a.candidate).localeCompare(JSON.stringify(b.candidate)));
+  const unique = new Map();
+  for (const { candidate, score } of ranked) {
+    const key = JSON.stringify([isbn13Key(candidate.isbn), candidate.title.toLowerCase(), candidate.authors.join(",").toLowerCase()]);
+    if (!unique.has(key)) unique.set(key, { ...candidate, matchScore: Math.round(score) });
+  }
+  const matches = [...unique.values()].slice(0, 8);
   const draft = manualDraft(ocr, queries, gemini.metadata);
   if (!matches.length) throw new OperationalError("cover_no_match", "No trustworthy catalog match was found", { status: 404, attempts, details: { text: ocr.text, lines: ocr.lines, draft } });
   return { text: ocr.text, lines: ocr.lines, draft, matches };
