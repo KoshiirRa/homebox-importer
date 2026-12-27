@@ -144,19 +144,25 @@ npm run enrich:rpg
 
 The JSON report separates high-confidence system and edition proposals, preserved manual values, medium/low review suggestions, ambiguous records, unmatched tabletop records, and errors. Only high-confidence proposals are eligible for automatic writes. System and edition confidence are evaluated independently.
 
-After reviewing a dry run, write mode must be invoked explicitly:
-
-```sh
-node scripts/enrich-rpg-books.mjs --write
-```
-
-For an approval-sensitive batch, lock write mode to the exact reviewed snapshot so later provider results cannot expand its scope:
+After reviewing a dry run, save it and lock write mode to that exact snapshot so later provider results cannot expand its scope:
 
 ```sh
 node scripts/enrich-rpg-books.mjs --write --apply-report=reports/approved-dry-run.json
 ```
 
-Write mode fetches the complete current entity immediately before each update, preserves every updateable field, custom field, tag, parent relationship, and metadata value, and leaves attachments on Homebox's separate attachment relationship. Existing non-empty `Game System` and `Game Edition` values are authoritative. Correct or manually populated records cause no PUT request, making repeated runs idempotent. Concurrency is bounded to four by default and can be set from 1 through 10 with `RPG_ENRICH_CONCURRENCY`.
+Writing without a reviewed report re-runs inference across the whole inventory, so it requires a second explicit flag:
+
+```sh
+node scripts/enrich-rpg-books.mjs --write --unreviewed
+```
+
+The only accepted options are `--dry-run`, `--write`, `--apply-report=<file>` (or `--apply-report <file>`) and `--unreviewed`. Unknown, repeated, empty or conflicting arguments, and `--write` with neither `--apply-report` nor `--unreviewed`, stop the command before it contacts HomeBox.
+
+A game-line name alone is not enough for high confidence, because names such as `Pathfinder` or `Call of Cthulhu` are also fiction titles. A high-confidence proposal also needs separate tabletop evidence, such as an `RPG` tag or location, a rulebook or player's handbook title, or ISBN metadata that describes a roleplaying game. Titles marked as novels or stories, and ISBN records categorized as fiction, never receive high confidence.
+
+ISBN lookups send identifiers to the configured book providers, **including during a dry run**. Only checksum-valid ISBN-10 (including a final `X`) or `978`/`979` ISBN-13 values from book records are sent. The `ISBN` field is used first; serial and model numbers are considered only when the media type or entity type identifies a book.
+
+Write mode re-reads the complete current entity immediately before every update attempt, preserves every updateable field, custom field, tag, parent relationship, and metadata value, and leaves attachments on Homebox's separate attachment relationship. Only temporary failures are retried. Records that were archived, renamed or otherwise stopped qualifying are left unchanged and listed in `skippedChangedRecords`. HomeBox offers no conditional write, so an edit saved between that read and the update can still be overwritten; avoid editing RPG records while a write is running. Existing non-empty `Game System` and `Game Edition` values are authoritative. Correct or manually populated records cause no PUT request, making repeated runs idempotent. Concurrency is bounded to four by default and can be set from 1 through 10 with `RPG_ENRICH_CONCURRENCY`.
 
 ## Test/reset boundary
 

@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { HomeboxHttpError } from "../src/homebox.js";
+import { OperationalError } from "../src/operational-errors.js";
 import { applyApprovedReport, enrichRpgBooks, inferRpgFields, mergeRpgFields } from "../src/rpg-enrichment.js";
 
 function entity(overrides = {}) {
@@ -179,4 +181,175 @@ test("applies only the exact high-confidence fields in an approved dry-run repor
   assert.equal(writes[0].update.fields.find(field => field.name === "Game System").textValue, "Call of Cthulhu");
   assert.equal(writes[0].update.fields.some(field => field.name === "Game Edition"), false);
   assert.equal(report.appliedFieldUpdates, 1);
+});
+
+const noDelay = { baseDelayMs: 0 };
+
+function approvedReport(item, value = "Call of Cthulhu") {
+  return { mode: "dry-run", proposedGameSystemUpdates: [{ id: item.id, name: item.name, value, confidence: "high" }] };
+}
+
+// Holds one mutable record so a test can edit it between write attempts.
+function liveHomebox(initial, onPut) {
+  const state = { item: structuredClone(initial), puts: [] };
+  state.homebox = {
+    ...mockHomebox(initial),
+    entity: async () => structuredClone(state.item),
+    updateEntity: async (id, update) => {
+      state.puts.push(update);
+      await onPut(state, update);
+    }
+  };
+  return state;
+}
+
+const failOnce = edit => async (state, update) => {
+  if (state.puts.length > 1) return;
+  edit(state.item, update);
+  throw new HomeboxHttpError(503, "unavailable");
+};
+
+async function runBothWritePaths(initial, onPut, check) {
+  for (const approved of [false, true]) {
+    const state = liveHomebox(initial, onPut);
+    const options = { homebox: state.homebox, retryOptions: noDelay, logger: {} };
+    const report = approved
+      ? await applyApprovedReport({ ...options, report: approvedReport(initial) })
+      : await enrichRpgBooks({ ...options, write: true });
+    check(state, report);
+  }
+}
+
+const cthulhu = () => entity({ name: "Call of Cthulhu Keeper Rulebook" });
+
+test("a retried write keeps edits made after the first attempt", async () => {
+  await runBothWritePaths(cthulhu(), failOnce(item => { item.notes = "added by hand"; item.quantity = 3; }), (state, report) => {
+    assert.equal(state.puts.length, 2);
+    assert.equal(state.puts[1].notes, "added by hand");
+    assert.equal(state.puts[1].quantity, 3);
+    assert.equal(report.updatedEntities.length, 1);
+    assert.deepEqual(report.errors, []);
+  });
+});
+
+test("a retry preserves a game value entered in the meantime", async () => {
+  const edit = item => item.fields.push({ name: "Game System", type: "text", textValue: "My System" });
+  await runBothWritePaths(cthulhu(), failOnce(edit), (state, report) => {
+    assert.equal(state.puts.length, 1);
+    assert.equal(report.updatedEntities.length, 0);
+    const preserved = report.skippedExistingValues ?? report.existingValuesPreserved;
+    assert.deepEqual(preserved.map(value => value.value), ["My System"]);
+  });
+});
+
+test("a lost success response is recognised without a second PUT", async () => {
+  await runBothWritePaths(cthulhu(), failOnce((item, update) => { item.fields = update.fields; }), (state, report) => {
+    assert.equal(state.puts.length, 1);
+    assert.equal(report.updatedEntities.length, 1);
+    assert.deepEqual(report.errors, []);
+  });
+});
+
+test("a retry leaves archived, renamed and repurposed records alone", async () => {
+  const edits = [
+    ["archived", item => { item.archived = true; }],
+    ["renamed", item => { item.name = "Garden Hose"; }],
+    ["no longer a book", item => { item.fields = [{ name: "Media Type", type: "text", textValue: "Movie" }]; }]
+  ];
+  for (const [reason, edit] of edits) {
+    await runBothWritePaths(cthulhu(), failOnce(edit), (state, report) => {
+      assert.equal(state.puts.length, 1, reason);
+      assert.deepEqual(report.skippedChangedRecords.map(record => record.reason), [reason]);
+      assert.equal(report.updatedEntities.length, 0);
+    });
+  }
+});
+
+test("permanent write failures are not retried", async () => {
+  const reject = async () => { throw new HomeboxHttpError(422, "rejected"); };
+  await runBothWritePaths(cthulhu(), reject, (state, report) => {
+    assert.equal(state.puts.length, 1);
+    assert.equal(report.errors.length, 1);
+  });
+});
+
+async function lookedUpIsbns(overrides) {
+  const calls = [];
+  await enrichRpgBooks({
+    homebox: mockHomebox(entity(overrides)),
+    lookupIsbn: async isbn => { calls.push(isbn); return []; },
+    retryOptions: noDelay
+  });
+  return calls;
+}
+
+test("unrelated serial and model numbers never reach book providers", async () => {
+  const book = [{ name: "Media Type", type: "text", textValue: "Book" }];
+  const unrelated = [
+    { fields: [], serialNumber: "9780306406157" },
+    { fields: [], serialNumber: "0306406152" },
+    { fields: [{ name: "Media Type", type: "text", textValue: "Item" }], modelNumber: "9780306406157" },
+    { fields: book, serialNumber: "4006381333931" },
+    { fields: book, serialNumber: "9780306406158" },
+    { fields: book, serialNumber: "SN-03064-06152" },
+    { fields: [...book, { name: "ISBN", type: "text", textValue: "unknown" }], serialNumber: "9780306406157" }
+  ];
+  for (const overrides of unrelated) {
+    assert.deepEqual(await lookedUpIsbns(overrides), [], JSON.stringify(overrides));
+  }
+});
+
+test("validated ISBNs, including ISBN-10 ending in X, are looked up", async () => {
+  assert.deepEqual(await lookedUpIsbns({ serialNumber: "0-8044-2957-x" }), ["080442957X"]);
+  assert.deepEqual(await lookedUpIsbns({
+    fields: [{ name: "ISBN", type: "text", textValue: "978-0-306-40615-7" }],
+    serialNumber: "4006381333931"
+  }), ["9780306406157"]);
+});
+
+test("only temporary book-provider failures are retried", async () => {
+  for (const [code, expected] of [["provider_no_match", 1], ["provider_unavailable", 3]]) {
+    let calls = 0;
+    const report = await enrichRpgBooks({
+      homebox: mockHomebox(entity({ serialNumber: "9780306406157" })),
+      lookupIsbn: async () => { calls += 1; throw new OperationalError(code, "lookup failed"); },
+      retryOptions: noDelay
+    });
+    assert.equal(calls, expected, code);
+    assert.equal(report.metadataWarnings.length, 1);
+  }
+});
+
+test("fiction that shares a game name is never written automatically", async () => {
+  const plain = { tags: [], parent: { id: "shelf-2", name: "Fiction" } };
+  const titles = [
+    "The Call of Cthulhu and Other Weird Stories",
+    "Pathfinder: A Novel",
+    "Pathfinder: A Novel (First Edition)",
+    "The Call of Cthulhu",
+    "Pathfinder"
+  ];
+  for (const name of titles) {
+    const result = inferRpgFields(entity({ name, ...plain }), { path: `Books → Fiction → ${name}` });
+    assert.notEqual(result.system.confidence, "high", name);
+    assert.notEqual(result.edition.confidence, "high", name);
+  }
+  const categorized = inferRpgFields(entity({ name: "Starfinder" }), { isbnMetadata: { title: "Starfinder", categories: ["Fiction"] } });
+  assert.equal(categorized.system.confidence, "medium");
+
+  let writes = 0;
+  const report = await enrichRpgBooks({
+    homebox: mockHomebox(entity({ name: "Pathfinder: A Novel", ...plain }), async () => { writes += 1; }),
+    write: true,
+    retryOptions: noDelay
+  });
+  assert.equal(writes, 0);
+  assert.deepEqual(report.proposedGameSystemUpdates, []);
+});
+
+test("separate tabletop evidence restores high confidence", () => {
+  const untagged = { tags: [] };
+  assert.equal(inferRpgFields(entity({ name: "Pathfinder", ...untagged }), { path: "Games → RPG Shelf" }).system.confidence, "high");
+  assert.equal(inferRpgFields(entity({ name: "Dungeons & Dragons Player’s Handbook", ...untagged })).system.confidence, "high");
+  assert.equal(inferRpgFields(entity({ name: "Call of Cthulhu 7e", ...untagged })).system.confidence, "high");
 });
