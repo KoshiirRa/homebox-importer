@@ -1,4 +1,4 @@
-import { isBookCandidate } from "./candidate.js";
+import { isBookShaped, MEDIA_TYPES, toImportRequest } from "./candidate.js";
 import { buildManualDraftItem, createClientState, createRequestCoordinator, destinationFromQr } from "./client-state.js";
 import { canScanCoverInstead, coverOutcome, metadataSource } from "./cover-status.js";
 import { createImportSubmissionGuard, parseStrictQuantityInput, partialImportMessage } from "./import-submission.js";
@@ -162,7 +162,6 @@ export function initClient({
     elements.results.replaceChildren();
     state.getMatches().forEach((item, index) => {
       const imageUrl = item.coverUrl || item.imageUrl;
-      const creators = item.authors || item.creators || [];
       const identifier = item.isbn || item.lookupIdentifier || item.barcode;
       const card = doc.createElement("article");
       card.className = "book-card";
@@ -176,14 +175,18 @@ export function initClient({
       }
       const details = doc.createElement("div");
       const heading = doc.createElement("h3");
-      heading.textContent = item.subtitle ? `${item.title}: ${item.subtitle}` : item.title;
       const byline = doc.createElement("p");
       byline.className = "byline";
-      byline.textContent = creators.join(", ") || item.manufacturer || item.mediaType || "Item";
       const metadata = doc.createElement("p");
       metadata.className = "details";
-      metadata.textContent = [item.mediaType || "Book", item.publisher || item.manufacturer, item.publishedDate || item.releaseDate, identifier].filter(Boolean).join(" · ");
-      if (item.catalogCandidateIsbn) metadata.textContent += ` · Catalog candidate ISBN ${item.catalogCandidateIsbn} (not applied)`;
+      const describe = () => {
+        heading.textContent = item.subtitle ? `${item.title}: ${item.subtitle}` : item.title;
+        const creators = item.authors || item.creators || [];
+        byline.textContent = creators.join(", ") || item.manufacturer || item.mediaType || "Item";
+        metadata.textContent = [item.mediaType || "Book", item.publisher || item.manufacturer, item.publishedDate || item.releaseDate, identifier].filter(Boolean).join(" · ");
+        if (item.catalogCandidateIsbn) metadata.textContent += ` · Catalog candidate ISBN ${item.catalogCandidateIsbn} (not applied)`;
+      };
+      describe();
       const source = doc.createElement("p");
       source.className = "metadata-source";
       source.textContent = metadataSource(item.provider);
@@ -195,7 +198,17 @@ export function initClient({
       button.dataset.defaultLabel = "Add to selected box";
       button.textContent = button.dataset.defaultLabel;
       button.disabled = importGuard.isInFlight();
-      button.addEventListener("click", () => importMatch(index, button));
+      const { editor, titleInput, quantityRow, quantityInput } = buildMatchEditor(item, describe);
+      button.addEventListener("click", () => {
+        if (importGuard.isInFlight()) return;
+        if (!item.title) {
+          editor.open = true;
+          titleInput.focus();
+          return message("Enter a title before adding it.", "error");
+        }
+        if (!applyQuantity(item, quantityInput)) return;
+        importMatch(index, button);
+      });
       actions.append(button);
       if (canScanCoverInstead(item, coverLookupAvailable)) {
         const coverButton = doc.createElement("button");
@@ -205,7 +218,7 @@ export function initClient({
         coverButton.addEventListener("click", () => scanCoverInstead(item));
         actions.append(coverButton);
       }
-      details.append(heading, byline, metadata, source, actions);
+      details.append(heading, byline, metadata, source, editor, quantityRow, actions);
       card.append(image, details);
       elements.results.append(card);
     });
@@ -281,6 +294,84 @@ export function initClient({
     return input;
   }
 
+  function addTypeField(container, item, onChange = () => {}) {
+    const label = doc.createElement("label");
+    label.textContent = "Item type";
+    const select = doc.createElement("select");
+    for (const type of MEDIA_TYPES) {
+      const option = doc.createElement("option");
+      option.value = option.textContent = type;
+      select.append(option);
+    }
+    select.value = item.mediaType || (isBookShaped(item) ? "Book" : "Item");
+    select.addEventListener("change", () => {
+      item.mediaType = select.value;
+      onChange();
+    });
+    label.append(select);
+    container.append(label);
+  }
+
+  function addListField(container, labelText, item, key, onChange = () => {}) {
+    return addTextField(container, labelText, (item[key] ?? []).join(", "), value => {
+      item[key] = value.split(",").map(entry => entry.trim()).filter(Boolean);
+      onChange();
+    });
+  }
+
+  function addQuantityField(container, item) {
+    const input = addTextField(container, "Quantity", String(item.quantity ?? 1), value => {
+      const parsed = parseStrictQuantityInput(value);
+      item.quantity = parsed.ok ? parsed.value : value;
+    });
+    input.type = "number";
+    input.min = "1";
+    input.step = "1";
+    input.inputMode = "numeric";
+    return input;
+  }
+
+  function applyQuantity(item, input) {
+    const parsed = parseStrictQuantityInput(input.value);
+    if (!parsed.ok) {
+      input.focus();
+      message(parsed.error, "error");
+      return false;
+    }
+    item.quantity = parsed.value;
+    return true;
+  }
+
+  function buildMatchEditor(item, onChange) {
+    const editor = doc.createElement("details");
+    editor.className = "match-editor";
+    const summary = doc.createElement("summary");
+    summary.textContent = "Edit details before adding";
+    editor.append(summary);
+    const field = (labelText, key) => addTextField(editor, labelText, item[key] ?? "", value => {
+      item[key] = value.trim();
+      onChange();
+    });
+    const bookShaped = isBookShaped(item);
+    // Saving a book record as another type needs an identifier to keep as its barcode.
+    if (!bookShaped || item.lookupIdentifier || item.isbn) addTypeField(editor, item, onChange);
+    const titleInput = field("Title", "title");
+    if (bookShaped) {
+      field("Subtitle", "subtitle");
+      addListField(editor, "Author(s), separated by commas", item, "authors", onChange);
+      field("Publisher", "publisher");
+      field("Published date or year", "publishedDate");
+    } else {
+      addListField(editor, "Creator, artist, studio, or developer", item, "creators", onChange);
+      field("Publisher or manufacturer", "manufacturer");
+      field("Model or catalog number", "modelNumber");
+      field("Release date or year", "releaseDate");
+    }
+    const quantityRow = doc.createElement("div");
+    const quantityInput = addQuantityField(quantityRow, item);
+    return { editor, titleInput, quantityRow, quantityInput };
+  }
+
   function renderManualDraft(barcode, isBook = false, draft = null, provenance = "manual_after_no_match", { append = false, focus = true } = {}) {
     const item = buildManualDraftItem(barcode, { isBook, draft, provenance });
     let matchIndex;
@@ -309,7 +400,6 @@ export function initClient({
       fields.append(suggestion);
     }
     const titleInput = addTextField(fields, draft ? "Title (cover suggestion)" : "Title", item.title, value => { item.title = value.trim(); }, true);
-    let quantityInput = null;
     if (isBook) {
       addTextField(fields, draft ? "Subtitle (cover suggestion)" : "Subtitle", item.subtitle, value => { item.subtitle = value.trim(); });
       addTextField(fields, draft ? "Author(s), separated by commas (cover suggestion)" : "Author(s), separated by commas", item.authors.join(", "), value => {
@@ -322,30 +412,11 @@ export function initClient({
       addTextField(fields, "Other identifier type (optional)", "", value => { item.alternateIdentifierType = value.trim(); });
       addTextField(fields, "Other identifier value (optional)", "", value => { item.alternateIdentifier = value.trim(); });
     } else {
-      const typeLabel = doc.createElement("label");
-      typeLabel.textContent = "Item type";
-      const typeSelect = doc.createElement("select");
-      for (const type of ["Item", "Movie", "Video Game", "Music", "Book"]) {
-        const option = doc.createElement("option");
-        option.value = option.textContent = type;
-        typeSelect.append(option);
-      }
-      typeSelect.addEventListener("change", () => { item.mediaType = typeSelect.value; });
-      typeLabel.append(typeSelect);
-      fields.append(typeLabel);
-      addTextField(fields, "Creator, artist, studio, or developer", "", value => {
-        item.creators = value.split(",").map(creator => creator.trim()).filter(Boolean);
-      });
+      addTypeField(fields, item);
+      addListField(fields, "Creator, artist, studio, or developer", item, "creators");
       addTextField(fields, "Publisher or manufacturer", "", value => { item.manufacturer = value.trim(); });
-      quantityInput = addTextField(fields, "Quantity", "1", value => {
-        const parsed = parseStrictQuantityInput(value);
-        item.quantity = parsed.ok ? parsed.value : value;
-      });
-      quantityInput.type = "number";
-      quantityInput.min = "1";
-      quantityInput.step = "1";
-      quantityInput.inputMode = "numeric";
     }
+    const quantityInput = addQuantityField(fields, item);
     const button = doc.createElement("button");
     button.type = "button";
     button.dataset.importAction = "true";
@@ -358,14 +429,7 @@ export function initClient({
         titleInput.focus();
         return message(`Enter the ${isBook ? "book" : "item"} title before adding it.`, "error");
       }
-      if (quantityInput) {
-        const parsedQuantity = parseStrictQuantityInput(quantityInput.value);
-        if (!parsedQuantity.ok) {
-          quantityInput.focus();
-          return message(parsedQuantity.error, "error");
-        }
-        item.quantity = parsedQuantity.value;
-      }
+      if (!applyQuantity(item, quantityInput)) return;
       importMatch(matchIndex, button);
     });
     fields.append(button);
@@ -483,15 +547,15 @@ export function initClient({
     if (!destinationId) return message("Select a destination box first.", "error");
     const { draftId: submittedDraftId, item } = state.snapshotImport(index);
     if (!item) return;
-    const isBook = isBookCandidate(item);
+    let request;
+    try { request = toImportRequest(item); } catch (error) { return message(error.message, "error"); }
+    const isBook = request.kind === "book";
     await importGuard.run(async () => {
-      message(`Adding ${isBook ? "book" : item.mediaType?.toLowerCase() || "item"} to HomeBox…`);
+      message(`Adding ${isBook ? "book" : request.record.mediaType?.toLowerCase() || "item"} to HomeBox…`);
       try {
         const entity = await jsonRequest(isBook ? "/api/import/books" : "/api/import/items", {
           method: "POST", headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(isBook
-            ? { book: item, parentId: destinationId }
-            : { item, parentId: destinationId })
+          body: JSON.stringify({ [request.kind]: request.record, parentId: destinationId })
         });
         if (entity?.partial) {
           if (triggerButton) {

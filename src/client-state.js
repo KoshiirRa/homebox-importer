@@ -54,6 +54,7 @@ export function buildManualDraftItem(identifier, { isBook = false, draft = null,
       alternateIdentifier: "",
       description: "",
       coverUrl: "",
+      quantity: 1,
       provenance
     };
   }

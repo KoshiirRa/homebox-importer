@@ -11,12 +11,32 @@ export function isValidGtin(value) {
   return (10 - (sum % 10)) % 10 === checkDigit;
 }
 
+// Whole segments of a provider category path, so "DVD & Blu-ray Players" is not a DVD.
+const CATEGORY_TYPES = [
+  ["Video Game", new Set(["video game software", "video games", "pc games", "computer games"])],
+  ["Movie", new Set(["dvds & videos", "movies", "movies & tv", "dvd", "dvds", "blu-ray", "blu-ray discs"])],
+  ["Music", new Set(["music & sound recordings", "music", "music cds", "cds", "records & lps", "vinyl records", "music cassette tapes"])],
+  ["Book", new Set(["books", "print books"])]
+];
+
+const TITLE_TYPES = [
+  ["Video Game", /\b(?:video game|nintendo (?:switch|ds|3ds|64)|playstation(?: ?[1-5])?|ps[2-5]|xbox(?: 360| one| series [xs])?|wii(?: u)?|game ?boy(?: advance| color)?|gamecube)\b/],
+  ["Movie", /\b(?:blu-?ray|dvd|4k ultra hd)\b/],
+  ["Music", /\b(?:audio cd|music cd|compact disc|vinyl (?:lp|record)|record album|cassette album)\b|[[(]vinyl[\])]/]
+];
+
+// Hardware, accessories and blank media name a platform or format without being that media.
+const ACCESSORY_WORDS = /\b(?:accessor(?:y|ies)|adapters?|adaptors?|bags?|batter(?:y|ies)|blank|brush|burner|cables?|cameras?|cases?|chargers?|cleaner|cleaning|consoles?|controllers?|cords?|cover|dock|drive|dvd[-+]r(?:w)?|headphones|headset|holder|keyboard|mount|mouse|players?|protector|rack|recordable|recorder|remote|shelf|skin|sleeves?|stand|storage|tower)\b/;
+
 function classifyProduct(item) {
-  const text = `${item.category ?? ""} ${item.title ?? ""}`.toLowerCase();
-  if (/video game|gaming|playstation|xbox|nintendo|switch|game boy|wii/.test(text)) return "Video Game";
-  if (/blu.?ray|dvd|movie|movies|film|video/.test(text)) return "Movie";
-  if (/compact disc|audio cd|music|vinyl|record album|cassette/.test(text)) return "Music";
-  return "Item";
+  const category = String(item.category ?? "").toLowerCase();
+  const segments = category.split(">").map(segment => segment.trim());
+  const categorized = CATEGORY_TYPES.find(([, names]) => segments.some(segment => names.has(segment)));
+  if (categorized) return categorized[0];
+
+  const title = String(item.title ?? "").toLowerCase();
+  if (ACCESSORY_WORDS.test(`${category} ${title}`)) return "Item";
+  return TITLE_TYPES.find(([, pattern]) => pattern.test(title))?.[0] ?? "Item";
 }
 
 export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToken = "", upcItemDbApiKey = "" } = {}) {

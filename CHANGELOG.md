@@ -4,7 +4,16 @@ All notable changes to HomeBox Importer are documented here.
 
 ## Unreleased
 
+### Added
+
+- Provider matches can be corrected before import: item type, title, core
+  fields and quantity. This does not require cover scanning to be configured.
+- Manual book entries accept a quantity.
+
 ### Changed
+
+- **Breaking:** `/api/import/books` and `/api/import/items` reject fields they
+  do not read instead of silently ignoring them.
 
 - **Breaking:** `enrich-rpg-books.mjs --write` now requires either
   `--apply-report=<file>` or the new `--unreviewed` flag.
@@ -14,6 +23,11 @@ All notable changes to HomeBox Importer are documented here.
 
 ### Fixed
 
+- A manual retail-barcode entry typed as `Book` no longer loses its barcode,
+  creator, publisher and quantity.
+- Product types now come from provider categories and specific platform or
+  format terms, so light switches, network switches, video cables and plastic
+  film are no longer classified as video games or movies.
 - Rejected unknown, repeated, empty and conflicting enrichment arguments before
   any HomeBox request, so a mistyped `--apply-report` cannot start an
   unreviewed write.
