@@ -4,6 +4,8 @@ All notable changes to HomeBox Importer are documented here.
 
 ## Unreleased
 
+## [0.6.0] - 2026-12-27
+
 ### Added
 
 - Provider matches can be corrected before import: item type, title, core
@@ -12,17 +14,36 @@ All notable changes to HomeBox Importer are documented here.
 
 ### Changed
 
-- **Breaking:** `/api/import/books` and `/api/import/items` reject fields they
-  do not read instead of silently ignoring them.
-
+- **Breaking:** `/api/import/books` and `/api/import/items` return HTTP 400
+  and identify the unexpected field. API clients must send only fields
+  accepted by the route they call.
 - **Breaking:** `enrich-rpg-books.mjs --write` now requires either
   `--apply-report=<file>` or the new `--unreviewed` flag.
+- Import requests validate identifiers, destination UUIDs, positive whole-number
+  quantities, and HomeBox text limits before creating an item.
+- Unknown `/api` paths return a JSON 404.
 - RPG enrichment no longer assigns high confidence from a game-line name or
   edition alone; separate tabletop evidence is required, and fiction is never
   written by inference.
 
 ### Fixed
 
+- Transient HomeBox update failures are retried against the same created
+  entity. If the update ultimately fails, the API returns HTTP 207 with the
+  created entity ID. The browser prevents duplicate submissions and shows that
+  ID when an import is incomplete.
+- The browser keeps the selected destination and box contents in sync, discards
+  stale lookup and cover responses, and preserves newer drafts when an older
+  import completes.
+- Catalog matching preserves conflicting ISBN evidence for import validation,
+  recognizes equivalent ISBN-10 and ISBN-13 values, and retains distinct
+  editions and the strongest cover matches.
+- Barcode lookups accept ISBN-10 check digits ending in `X`, expand UPC-E
+  scans, and route 12-digit UPCs beginning with `978` as retail barcodes.
+  Validation rejects barcode text with unsupported characters.
+- Book, media, and cover lookups continue past provider failures. When every
+  provider attempt fails, the app reports the outage and keeps editable
+  manual entry available.
 - A manual retail-barcode entry typed as `Book` no longer loses its barcode,
   creator, publisher and quantity.
 - Product types now come from provider categories and specific platform or
@@ -36,6 +57,19 @@ All notable changes to HomeBox Importer are documented here.
   book-provider "no match" results are no longer retried.
 - Sent only validated ISBNs from book records to external providers, including
   ISBN-10 values ending in `X`.
+
+### Security
+
+- Updated Express transitive dependencies `body-parser` to 2.4.0,
+  `proxy-addr` to 2.0.8, and `qs` to 6.17.2 to resolve npm audit advisories.
+- Updated the browser-bundled DOMPurify dependency from 3.4.13 to 3.5.1.
+
+### Verification
+
+- The production build and all 153 automated tests pass on Ubuntu with Node.js
+  22.
+- Both the full npm audit and the production-only audit report zero known
+  vulnerabilities.
 
 ## [0.5.0] - 2026-09-07
 
