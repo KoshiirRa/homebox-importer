@@ -137,7 +137,7 @@ function matchesSelector(node, selector) {
   return false;
 }
 
-function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, prepareCoverImage = async () => "data:image/jpeg;base64,aA==" } = {}) {
+function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, createScanner = null, prepareCoverImage = async () => "data:image/jpeg;base64,aA==" } = {}) {
   const byId = new Map([
     ["status", new FakeElement("p", "status")],
     ["location", new FakeElement("select", "location")],
@@ -185,6 +185,7 @@ function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, prepa
     document: doc,
     window: win,
     fetch: fetchImpl,
+    createScanner,
     prepareCoverImage
   });
 
@@ -738,4 +739,56 @@ test("an empty title or invalid quantity on a provider match writes nothing", as
   assert.match(flow.message.textContent, /Enter a title/);
   assert.equal(flow.control("Title").focused, true);
   assert.deepEqual(flow.writes, []);
+});
+
+test("manual fallback routes ISBN-10 with X to book form, 978-prefix UPC to item form, and passes scanner UPC-E format", async () => {
+  const requestedUrls = [];
+  let scanCallback;
+  const fetchImpl = async url => {
+    requestedUrls.push(url);
+    if (url === "/api/health") {
+      return jsonResponse({ ok: true, homebox: { version: "0.26.2" }, features: { coverLookup: true } });
+    }
+    if (url === "/api/locations") {
+      return jsonResponse([{ id: BOX_A, name: "Box A", path: "Box A" }]);
+    }
+    if (url === `/api/boxes/${BOX_A}`) {
+      return jsonResponse({ box: { id: BOX_A, name: "Box A" }, items: [] });
+    }
+    if (url.startsWith("/api/lookup/")) {
+      return jsonResponse({ error: "No metadata found", code: "provider_no_match" }, 404);
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+  const createScanner = () => ({
+    decodeFromVideoDevice: async (_device, _video, onResult) => {
+      scanCallback = onResult;
+      return { stop: () => {} };
+    }
+  });
+  const { app, byId } = createFakeEnvironment({ fetchImpl, createScanner });
+  await app.ready;
+
+  // 1. Unmatched ISBN-10 ending in X opens manual book form with preserved ISBN-10 and cover fallback.
+  byId.get("isbn").value = "0-8044-2957-X";
+  await app.lookup();
+  assert.equal(byId.get("results").querySelectorAll("h3")[0].textContent, "Add book details");
+  assert.equal(byId.get("cover-fallback").hidden, false);
+  assert.equal(app.state.getMatches()[0].isbn, "080442957X");
+
+  // 2. Unmatched 12-digit 978-prefix UPC opens manual item form, not book form.
+  byId.get("isbn").value = "978123456786";
+  await app.lookup();
+  assert.equal(byId.get("results").querySelectorAll("h3")[0].textContent, "Add item details");
+  assert.equal(byId.get("cover-fallback").hidden, true);
+  assert.equal(app.state.getMatches()[0].barcode, "978123456786");
+
+  // 3. Scanner UPC-E result sends ?format=UPC_E and expands UPC-E on manual item fallback.
+  byId.get("scan").click();
+  await Promise.resolve();
+  scanCallback({ getText: () => "01200003", getBarcodeFormat: () => 15 });
+  await new Promise(resolve => setTimeout(resolve, 10));
+  assert.equal(requestedUrls.includes("/api/lookup/01200003?format=UPC_E"), true);
+  assert.equal(byId.get("results").querySelectorAll("h3")[0].textContent, "Add item details");
+  assert.equal(app.state.getMatches()[0].barcode, "012000000003");
 });

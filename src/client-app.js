@@ -1,3 +1,4 @@
+import { normalizeBarcodeFormat, parseLookupIdentifier } from "./barcode.js";
 import { isBookShaped, MEDIA_TYPES, toImportRequest } from "./candidate.js";
 import { buildManualDraftItem, createClientState, createRequestCoordinator, destinationFromQr } from "./client-state.js";
 import { canScanCoverInstead, coverOutcome, metadataSource } from "./cover-status.js";
@@ -490,7 +491,7 @@ export function initClient({
     }
   }
 
-  async function lookup() {
+  async function lookup({ format = "" } = {}) {
     const { id: requestId, signal } = workflowRequests.start();
     const { scannedBarcode, coverContext } = state.beginLookup(elements.barcode.value);
     resetCoverPanel();
@@ -499,16 +500,21 @@ export function initClient({
       message("Enter or scan a barcode first.", "error");
       return;
     }
+    const parsed = parseLookupIdentifier(scannedBarcode, { format });
+    const normalizedFormat = normalizeBarcodeFormat(format);
+    const lookupUrl = normalizedFormat
+      ? `/api/lookup/${encodeURIComponent(scannedBarcode)}?format=${encodeURIComponent(normalizedFormat)}`
+      : `/api/lookup/${encodeURIComponent(scannedBarcode)}`;
     message("Looking up barcode…");
     try {
-      const found = await jsonRequest(`/api/lookup/${encodeURIComponent(scannedBarcode)}`, { signal });
+      const found = await jsonRequest(lookupUrl, { signal });
       if (!workflowRequests.isCurrent(requestId)) return;
       state.replaceMatches(found);
       renderMatches();
       message(`${found.length} metadata match${found.length === 1 ? "" : "es"} found.`, "success");
     } catch (error) {
       if (error?.name === "AbortError" || !workflowRequests.isCurrent(requestId)) return;
-      if (error.code === "provider_no_match" && /^(978|979)/.test(scannedBarcode.replace(/\D/g, ""))) {
+      if (error.code === "provider_no_match" && parsed?.kind === "book") {
         renderManualDraft(coverContext.isbn, true, null, "manual_after_no_match");
         elements.coverFallback.hidden = !coverLookupAvailable;
         return message(coverLookupAvailable
@@ -516,7 +522,7 @@ export function initClient({
           : "No public book match found. Enter the missing details below.");
       }
       if (error.code === "provider_no_match") {
-        renderManualDraft(scannedBarcode, false, null, "manual_after_no_match");
+        renderManualDraft(parsed?.identifier || scannedBarcode, false, null, "manual_after_no_match");
         return message("No public product match found. Enter the item details below.");
       }
       message(error.message, "error");
@@ -614,12 +620,13 @@ export function initClient({
       scannerControls = await reader.decodeFromVideoDevice(undefined, elements.video, result => {
         if (!result) return;
         const value = result.getText();
+        const format = normalizeBarcodeFormat(result.getBarcodeFormat?.());
         stopScanner();
         if (mode === "container" || destinationFromQr(value)) {
           selectScannedContainer(value);
         } else {
           elements.barcode.value = value;
-          lookup();
+          lookup({ format });
         }
       });
       message(mode === "container"
@@ -641,7 +648,7 @@ export function initClient({
   elements.location.addEventListener("change", () => {
     selectDestination(elements.location.value, { source: "dropdown" });
   });
-  elements.lookup.addEventListener("click", lookup);
+  elements.lookup.addEventListener("click", () => lookup());
   elements.scanContainer.addEventListener("click", () => startScanner("container"));
   elements.scan.addEventListener("click", () => startScanner("item"));
   elements.noIsbn.addEventListener("click", startIdentifierlessBook);

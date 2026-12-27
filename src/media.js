@@ -1,15 +1,7 @@
-export function normalizeBarcode(value) {
-  return String(value ?? "").replace(/\D/g, "");
-}
+import { expandUpcE, isValidGtin, normalizeBarcode, parseRetailBarcode } from "./barcode.js";
+import { OperationalError } from "./operational-errors.js";
 
-export function isValidGtin(value) {
-  const barcode = normalizeBarcode(value);
-  if (![8, 12, 13, 14].includes(barcode.length)) return false;
-  const digits = [...barcode].map(Number);
-  const checkDigit = digits.pop();
-  const sum = digits.reverse().reduce((total, digit, index) => total + digit * (index % 2 === 0 ? 3 : 1), 0);
-  return (10 - (sum % 10)) % 10 === checkDigit;
-}
+export { expandUpcE, isValidGtin, normalizeBarcode, parseRetailBarcode };
 
 // Whole segments of a provider category path, so "DVD & Blu-ray Players" is not a DVD.
 const CATEGORY_TYPES = [
@@ -39,9 +31,9 @@ function classifyProduct(item) {
   return TITLE_TYPES.find(([, pattern]) => pattern.test(title))?.[0] ?? "Item";
 }
 
-export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToken = "", upcItemDbApiKey = "" } = {}) {
-  const barcode = normalizeBarcode(barcodeValue);
-  if (!isValidGtin(barcode)) throw new OperationalError("invalid_identifier", "Enter a valid UPC, EAN, or GTIN barcode", { status: 400 });
+export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToken = "", upcItemDbApiKey = "", format = "" } = {}) {
+  const barcode = parseRetailBarcode(barcodeValue, { format });
+  if (!barcode) throw new OperationalError("invalid_identifier", "Enter a valid UPC, EAN, or GTIN barcode", { status: 400 });
 
   if (discogsToken) {
     const discogsUrl = new URL("https://api.discogs.com/database/search");
@@ -138,4 +130,3 @@ export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToke
 
   throw new OperationalError("provider_no_match", `No product metadata found for barcode ${barcode}`, { status: 404 });
 }
-import { OperationalError } from "./operational-errors.js";

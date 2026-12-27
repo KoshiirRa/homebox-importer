@@ -680,3 +680,74 @@ test("recovers from a transient PUT failure over HTTP without repeating POST", a
     { method: "PUT", path: `/api/v1/entities/${ITEM_ID}` }
   ]);
 });
+
+test("routes ISBN-10 with X, UPC-E, 978-prefix 12-digit UPCs, rejects noisy input, and returns JSON 404 for unknown /api paths", async t => {
+  const bookCalls = [];
+  const mediaCalls = [];
+  const homebox = { status: async () => ({ health: true }), locations: async () => [] };
+  const bookLookup = async isbn => {
+    bookCalls.push(isbn);
+    return [{ provider: "Test Books", isbn, title: "ISBN-10 Book", authors: ["Author"] }];
+  };
+  const mediaLookup = async barcode => {
+    mediaCalls.push(barcode);
+    return [{ provider: "Test Media", barcode, title: "Retail Item", mediaType: "Item", quantity: 1 }];
+  };
+  const server = createApp({ homebox, bookLookup, mediaLookup, logger: { info: () => {}, error: () => {} } }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // 1. ISBN-10 ending in X converts to ISBN-13 and routes to bookLookup.
+  const isbn10Res = await fetch(`${base}/api/lookup/0-8044-2957-X`);
+  assert.equal(isbn10Res.status, 200);
+  const isbn10Matches = await isbn10Res.json();
+  assert.equal(isbn10Matches[0].mediaType, "Book");
+  assert.equal(isbn10Matches[0].lookupIdentifier, "9780804429573");
+  assert.deepEqual(bookCalls, ["9780804429573"]);
+
+  // 2. UPC-E expands to UPC-A and routes to mediaLookup.
+  const upceRes = await fetch(`${base}/api/lookup/04252614`);
+  assert.equal(upceRes.status, 200);
+  assert.equal((await upceRes.json())[0].barcode, "042100005264");
+
+  // 3. Ambiguous 8-digit code with UPC_E scanner format expands to UPC-A.
+  const upceFmtRes = await fetch(`${base}/api/lookup/01200003?format=UPC_E`);
+  assert.equal(upceFmtRes.status, 200);
+  assert.equal((await upceFmtRes.json())[0].barcode, "012000000003");
+
+  // 4. 12-digit UPC starting with 978 routes to mediaLookup, not bookLookup.
+  const upc978Res = await fetch(`${base}/api/lookup/978123456786`);
+  assert.equal(upc978Res.status, 200);
+  assert.equal((await upc978Res.json())[0].barcode, "978123456786");
+  assert.deepEqual(mediaCalls, ["042100005264", "012000000003", "978123456786"]);
+  assert.deepEqual(bookCalls, ["9780804429573"]);
+
+  // 5. Arbitrary noisy strings return 400 invalid_identifier without calling providers.
+  for (const noisy of ["Order #978-0-306-40615-7", "item 012345678905", "not-a-barcode"]) {
+    const res = await fetch(`${base}/api/lookup/${encodeURIComponent(noisy)}`);
+    assert.equal(res.status, 400);
+    assert.equal((await res.json()).code, "invalid_identifier");
+  }
+  assert.equal(bookCalls.length, 1);
+  assert.equal(mediaCalls.length, 3);
+
+  // 6. Unknown or empty /api/* paths return JSON 404, not SPA HTML 200.
+  for (const [method, path] of [
+    ["GET", "/api/unknown"],
+    ["GET", "/api/lookup/"],
+    ["GET", "/api/books/"],
+    ["POST", "/api/unknown"]
+  ]) {
+    const res = await fetch(`${base}${path}`, { method });
+    assert.equal(res.status, 404, `${method} ${path}`);
+    assert.match(res.headers.get("content-type") ?? "", /application\/json/);
+    assert.equal((await res.json()).code, "not_found");
+  }
+
+  // 7. Non-API SPA fallback serves index.html with root option (works under dot-prefixed paths) and text inputmode.
+  const spaRes = await fetch(`${base}/box-scan-view`);
+  assert.equal(spaRes.status, 200);
+  const spaHtml = await spaRes.text();
+  assert.match(spaHtml, /id="isbn"[^>]*inputmode="text"/);
+});

@@ -1,3 +1,4 @@
+import { normalizeBarcode, parseRetailBarcode } from "./barcode.js";
 import { coverFallbackIdentifier, createCoverContext } from "./cover-status.js";
 import { validatedIsbn } from "./isbn.js";
 
@@ -61,7 +62,7 @@ export function buildManualDraftItem(identifier, { isBook = false, draft = null,
   return {
     provider: "Manual entry",
     providerId: String(identifier ?? ""),
-    barcode: String(identifier ?? "").replace(/\D/g, ""),
+    barcode: parseRetailBarcode(identifier) || normalizeBarcode(identifier),
     title: "",
     mediaType: "Item",
     creators: [],
