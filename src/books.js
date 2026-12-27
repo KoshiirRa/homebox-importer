@@ -1,5 +1,5 @@
 import { searchBraveBooks } from "./brave.js";
-import { isValidIsbn, normalizeIsbn } from "./isbn.js";
+import { isbn13Key, isValidIsbn, normalizeIsbn, selectCatalogIsbn } from "./isbn.js";
 import { OperationalError, providerAttempt } from "./operational-errors.js";
 
 export { isValidIsbn, normalizeIsbn };
@@ -14,7 +14,30 @@ function metadataScore(book) {
     + (book.subtitle ? 30 : 0)
     + Math.min(book.description?.length ?? 0, 300) / 20
     + (book.authors?.length ? 5 : 0)
+    + (book.publisher ? 2 : 0)
+    + (book.publishedDate ? 2 : 0)
     + (book.coverUrl ? 3 : 0);
+}
+
+function rankBookMatches(matches, isbn) {
+  const ranked = matches.map(book => ({
+    book,
+    titleKey: bookDisplayTitle(book).trim().toLocaleLowerCase(),
+    isbnKey: isbn13Key(book.isbn),
+    // The adapters return the scanned ISBN for an equivalent match.
+    rank: book.isbn === isbn ? 2 : book.isbn ? 0 : 1,
+    score: metadataScore(book)
+  })).sort((left, right) => right.rank - left.rank || right.score - left.score);
+
+  const exactTitles = new Set(ranked.filter(entry => entry.rank === 2).map(entry => entry.titleKey));
+  const seen = new Set();
+  return ranked.filter(({ titleKey, isbnKey }) => {
+    if (!isbnKey && exactTitles.has(titleKey)) return false;
+    const key = JSON.stringify([titleKey, isbnKey]);
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  }).map(entry => entry.book);
 }
 
 async function fetchProvider(fetchImpl, ...args) {
@@ -50,11 +73,11 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
   if (data) {
     matches.push(...(data.items ?? []).map(item => {
       const info = item.volumeInfo ?? {};
-      const reportedIsbns = (info.industryIdentifiers ?? []).map(identifier => normalizeIsbn(identifier.identifier));
+      const reportedIsbns = (info.industryIdentifiers ?? []).map(identifier => identifier.identifier);
       return {
         provider: "Google Books",
         providerId: item.id,
-        isbn: reportedIsbns.includes(isbn) ? isbn : "",
+        isbn: selectCatalogIsbn(reportedIsbns, isbn),
         title: info.title ?? "Untitled book",
         subtitle: info.subtitle ?? "",
         authors: info.authors ?? [],
@@ -80,7 +103,10 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
     matches.push({
       provider: "Open Library",
       providerId: exactBook.key ?? isbn,
-      isbn,
+      isbn: selectCatalogIsbn([
+        ...(exactBook.identifiers?.isbn_13 ?? []),
+        ...(exactBook.identifiers?.isbn_10 ?? [])
+      ], isbn) || isbn,
       title: exactBook.title ?? "Untitled book",
       subtitle: exactBook.subtitle ?? "",
       authors: (exactBook.authors ?? []).map(author => author.name).filter(Boolean),
@@ -109,7 +135,9 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
       matches.push(...(fallbackData.docs ?? []).map((book, index) => ({
         provider: "Open Library",
         providerId: index === 0 && edition?.key ? edition.key : book.key ?? isbn,
-        isbn: (book.isbn ?? []).map(normalizeIsbn).includes(isbn) ? isbn : "",
+        isbn: (index === 0 && edition
+          ? selectCatalogIsbn([...(edition.isbn_13 ?? []), ...(edition.isbn_10 ?? [])], isbn)
+          : "") || selectCatalogIsbn(book.isbn ?? [], isbn),
         title: index === 0 ? edition?.title || book.title || "Untitled book" : book.title ?? "Untitled book",
         subtitle: index === 0 ? edition?.subtitle || book.subtitle || "" : book.subtitle ?? "",
         authors: book.author_name ?? [],
@@ -152,7 +180,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
       const hardcoverMatches = (hardcoverData.data?.editions ?? []).map(edition => ({
         provider: "Hardcover",
         providerId: String(edition.id),
-        isbn: [edition.isbn_10, edition.isbn_13].map(normalizeIsbn).includes(isbn) ? isbn : "",
+        isbn: selectCatalogIsbn([edition.isbn_13, edition.isbn_10], isbn),
         title: edition.title || edition.book?.title || "Untitled book",
         subtitle: edition.subtitle || edition.book?.subtitle || "",
         authors: (edition.book?.contributions ?? []).map(contribution => contribution.author?.name).filter(Boolean),
@@ -180,7 +208,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
         matches.push({
           provider: "ISBNdb",
           providerId: book.isbn13 || book.isbn || isbn,
-          isbn: [book.isbn13, book.isbn].map(normalizeIsbn).includes(isbn) ? isbn : "",
+          isbn: selectCatalogIsbn([book.isbn13, book.isbn], isbn),
           title: book.title,
           subtitle: "",
           authors: book.authors ?? [],
@@ -205,12 +233,5 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
       status: unavailable ? 502 : 404, attempts
     });
   }
-  const uniqueMatches = [...new Map(matches.map(book => [
-    bookDisplayTitle(book).trim().toLocaleLowerCase(),
-    book
-  ])).values()];
-  return uniqueMatches.sort((left, right) => {
-    const exactDifference = Number(right.isbn === isbn) - Number(left.isbn === isbn);
-    return exactDifference || metadataScore(right) - metadataScore(left);
-  });
+  return rankBookMatches(matches, isbn);
 }

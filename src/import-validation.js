@@ -1,4 +1,4 @@
-import { isValidIsbn, normalizeIsbn } from "./books.js";
+import { isbn13Key, isValidIsbn, normalizeIsbn } from "./isbn.js";
 import { isValidGtin, normalizeBarcode } from "./media.js";
 import { OperationalError } from "./operational-errors.js";
 
@@ -155,7 +155,7 @@ export function validateBookImport({ book, parentId }) {
   if (rawLookupId && !isValidIsbn(scannedIsbn)) {
     throw invalidField("lookupIdentifier", "Scanned ISBN must be a valid ISBN-10 or ISBN-13", { code: "invalid_identifier" });
   }
-  if (providerIsbn && scannedIsbn && providerIsbn !== scannedIsbn) {
+  if (providerIsbn && scannedIsbn && isbn13Key(providerIsbn) !== isbn13Key(scannedIsbn)) {
     throw invalidField("isbn", "The provider ISBN conflicts with the scanned ISBN; review another match or use manual entry", {
       code: "invalid_identifier",
       status: 409

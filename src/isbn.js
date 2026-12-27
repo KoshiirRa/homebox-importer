@@ -22,3 +22,21 @@ export function validatedIsbn(value) {
   const isbn = normalizeIsbn(value);
   return isValidIsbn(isbn) ? isbn : "";
 }
+
+export function isbn13Key(value) {
+  const isbn = validatedIsbn(value);
+  if (isbn.length !== 10) return isbn;
+  const prefix = `978${isbn.slice(0, 9)}`;
+  const sum = [...prefix].reduce((total, digit, index) => total + Number(digit) * (index % 2 ? 3 : 1), 0);
+  return `${prefix}${(10 - sum % 10) % 10}`;
+}
+
+// Keep a conflicting ISBN visible to the import guard.
+export function selectCatalogIsbn(values, scannedIsbn) {
+  const reported = values.map(validatedIsbn).filter(Boolean);
+  const scannedKey = isbn13Key(scannedIsbn);
+  if (scannedKey && reported.some(isbn => isbn13Key(isbn) === scannedKey)) {
+    return normalizeIsbn(scannedIsbn);
+  }
+  return reported[0] ?? "";
+}

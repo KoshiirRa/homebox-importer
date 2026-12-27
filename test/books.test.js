@@ -1,12 +1,20 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { isValidIsbn, lookupBook, normalizeIsbn } from "../src/books.js";
+import { isbn13Key } from "../src/isbn.js";
 
 test("normalizes and validates ISBN values", () => {
   assert.equal(normalizeIsbn("978-0-306-40615-7"), "9780306406157");
   assert.equal(isValidIsbn("978-0-306-40615-7"), true);
   assert.equal(isValidIsbn("0-306-40615-2"), true);
   assert.equal(isValidIsbn("9780306406158"), false);
+});
+
+test("canonicalizes ISBN-10 check digits for edition comparisons", () => {
+  assert.equal(isbn13Key("0-8044-2957-X"), "9780804429573");
+  assert.equal(isbn13Key("978-0-8044-2957-3"), "9780804429573");
+  assert.equal(isbn13Key("9798986753447"), "9798986753447");
+  assert.equal(isbn13Key("0-8044-2957-0"), "");
 });
 
 test("maps Google Books metadata", async () => {
