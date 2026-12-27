@@ -1,4 +1,5 @@
 import express from "express";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { parseLookupIdentifier } from "./barcode.js";
 import { lookupBook, normalizeIsbn } from "./books.js";
@@ -239,8 +240,9 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
   });
 
   const publicDirectory = fileURLToPath(new URL("../public", import.meta.url));
+  const indexHtml = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
   app.use(express.static(publicDirectory));
-  app.get("/{*path}", (_request, response) => response.sendFile("index.html", { root: publicDirectory }));
+  app.get("/{*path}", (_request, response) => response.type("html").send(indexHtml));
   app.use((error, _request, response, _next) => {
     if (error.unexpected) logger.error?.(error.stack || "Unexpected lookup defect");
     response.status(error.status || 502).json({
