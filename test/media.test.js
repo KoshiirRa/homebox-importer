@@ -69,7 +69,7 @@ test("classifies UPCitemdb products by category segments and specific title term
     ["The Hobbit", "Media > Books > Print Books", "Book"]
   ];
   for (const [title, category, expected] of cases) {
-    const fakeFetch = async url => String(url).includes("musicbrainz.org")
+    const fakeFetch = async url => new URL(url).hostname === "musicbrainz.org"
       ? Response.json({ releases: [] })
       : Response.json({ items: [{ title, category }] });
     const [match] = await lookupMedia("012345678905", fakeFetch);
