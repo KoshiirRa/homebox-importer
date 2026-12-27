@@ -547,6 +547,22 @@ test("rejects invalid import payloads and box IDs with field-specific 4xx errors
       path: "/api/import/items",
       body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", quantity: "3abc" } },
       field: "quantity"
+    },
+    {
+      // The shape the manual form once posted here, silently losing barcode and creators.
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", barcode: "012345678905", creators: ["A"], manufacturer: "M" } },
+      field: "barcode"
+    },
+    {
+      path: "/api/import/books",
+      body: { parentId: BOX_ID, book: { title: "Valid Book", mediaType: "Music" } },
+      field: "mediaType"
+    },
+    {
+      path: "/api/import/items",
+      body: { parentId: BOX_ID, item: { title: "Widget", barcode: "012345678905", authors: ["A"] } },
+      field: "authors"
     }
   ];
 

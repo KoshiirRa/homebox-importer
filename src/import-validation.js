@@ -1,3 +1,4 @@
+import { composeBookName } from "./candidate.js";
 import { isbn13Key, isValidIsbn, normalizeIsbn } from "./isbn.js";
 import { isValidGtin, normalizeBarcode } from "./media.js";
 import { OperationalError } from "./operational-errors.js";
@@ -14,6 +15,19 @@ export const MAX_QUANTITY = 100000;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 const encoder = new TextEncoder();
+
+export { composeBookName };
+
+const BOOK_FIELDS = new Set([
+  "title", "subtitle", "authors", "description", "isbn", "publisher", "publishedDate", "edition", "format",
+  "alternateIdentifierType", "alternateIdentifier", "coverUrl", "quantity",
+  // Lookup and review metadata returned with provider candidates.
+  "mediaType", "provider", "providerId", "provenance", "lookupIdentifier", "catalogCandidateIsbn", "sourceUrl", "matchScore"
+]);
+const ITEM_FIELDS = new Set([
+  "title", "creators", "description", "barcode", "manufacturer", "modelNumber", "releaseDate", "imageUrl",
+  "mediaType", "quantity", "provider", "providerId", "provenance"
+]);
 
 export function utf8ByteLength(value) {
   return encoder.encode(String(value ?? "")).byteLength;
@@ -39,6 +53,14 @@ export function isValidUuid(value) {
 
 function invalidField(field, message, { code = "invalid_input", status = 400 } = {}) {
   return new OperationalError(code, message, { status, details: { field } });
+}
+
+// A field this route does not read would otherwise be dropped while the import reports success.
+function rejectUnexpectedFields(record, allowed, label) {
+  const unexpected = Object.keys(record).find(key => !allowed.has(key));
+  if (unexpected === undefined) return;
+  const field = truncateUtf8(unexpected, 100);
+  throw invalidField(field, `Unexpected ${label} field: ${field}`);
 }
 
 export function assertUuid(value, field = "id", label = "Entity ID") {
@@ -87,15 +109,6 @@ export function validateQuantity(value, field = "quantity") {
   return value;
 }
 
-export function composeBookName(title, subtitle = "") {
-  const normalizedTitle = title.trim();
-  const normalizedSubtitle = subtitle.trim();
-  if (!normalizedSubtitle || normalizedTitle.toLocaleLowerCase().includes(normalizedSubtitle.toLocaleLowerCase())) {
-    return normalizedTitle;
-  }
-  return `${normalizedTitle}${/[:\-–—]\s*$/.test(normalizedTitle) ? " " : ": "}${normalizedSubtitle}`;
-}
-
 export function validateExtraFields(value, field = "extraFields") {
   if (value === undefined || value === null) return [];
   if (!Array.isArray(value)) {
@@ -128,6 +141,10 @@ export function validateExtraFields(value, field = "extraFields") {
 export function validateBookImport({ book, parentId }) {
   if (!book || typeof book !== "object" || Array.isArray(book)) {
     throw invalidField("book", "Book payload is required");
+  }
+  rejectUnexpectedFields(book, BOOK_FIELDS, "book");
+  if (book.mediaType !== undefined && book.mediaType !== "Book") {
+    throw invalidField("mediaType", "Only books can be imported as books");
   }
   if (!parentId) {
     throw invalidField("parentId", "Select a destination box or location", { code: "invalid_identifier" });
@@ -196,6 +213,7 @@ export function validateItemImport({ item, parentId }) {
   if (!item || typeof item !== "object" || Array.isArray(item)) {
     throw invalidField("item", "Item payload is required");
   }
+  rejectUnexpectedFields(item, ITEM_FIELDS, "item");
   if (!parentId) {
     throw invalidField("parentId", "Select a destination box or location", { code: "invalid_identifier" });
   }

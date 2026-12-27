@@ -46,3 +46,33 @@ test("maps MusicBrainz physical release metadata", async () => {
   assert.equal(matches[0].creators[0], "Example Artist");
   assert.equal(matches[0].description, "CD");
 });
+
+test("classifies UPCitemdb products by category segments and specific title terms", async () => {
+  const cases = [
+    ["Light Switch", "Hardware > Power & Electrical Supplies > Electrical Switches", "Item"],
+    ["Network Switch", "", "Item"],
+    ["8-Port Gigabit Switch", "Electronics > Networking > Hubs & Switches", "Item"],
+    ["Video Cable", "", "Item"],
+    ["Plastic Wrap Film", "Home & Garden > Kitchen & Dining > Food Storage", "Item"],
+    ["Vinyl Gloves", "", "Item"],
+    ["Music Stand", "Arts & Entertainment > Hobbies & Creative Arts", "Item"],
+    ["DVD Player", "Electronics > Video > Video Players & Recorders > DVD & Blu-ray Players", "Item"],
+    ["Blank DVD-R 50 Pack", "", "Item"],
+    ["Nintendo Switch Carrying Case", "Electronics > Electronics Accessories", "Item"],
+    ["PlayStation 5 Console", "Electronics > Video Game Consoles", "Item"],
+    ["Mario Kart 8 Deluxe - Nintendo Switch", "", "Video Game"],
+    ["Halo", "Software > Video Game Software", "Video Game"],
+    ["The Matrix (DVD)", "", "Movie"],
+    ["The Drive", "Media > DVDs & Videos", "Movie"],
+    ["Kind of Blue", "Media > Music & Sound Recordings > Records & LPs", "Music"],
+    ["Kind of Blue [Vinyl]", "", "Music"],
+    ["The Hobbit", "Media > Books > Print Books", "Book"]
+  ];
+  for (const [title, category, expected] of cases) {
+    const fakeFetch = async url => String(url).includes("musicbrainz.org")
+      ? Response.json({ releases: [] })
+      : Response.json({ items: [{ title, category }] });
+    const [match] = await lookupMedia("012345678905", fakeFetch);
+    assert.equal(match.mediaType, expected, `${title} | ${category}`);
+  }
+});

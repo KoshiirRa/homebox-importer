@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { createApp } from "../src/app.js";
 import { initClient } from "../src/client-app.js";
+import { HomeboxClient } from "../src/homebox.js";
+import { OperationalError } from "../src/operational-errors.js";
 import { buildManualDraftItem, createClientState, createRequestCoordinator, destinationFromQr } from "../src/client-state.js";
 
 const BOX_A = "11111111-1111-4111-8111-111111111111";
@@ -125,6 +128,7 @@ function matchesSelector(node, selector) {
     return node.tagName === "BUTTON" && node.dataset.importAction !== undefined;
   }
   if (selector === "button") return node.tagName === "BUTTON";
+  if (selector === "label") return node.tagName === "LABEL";
   if (selector === "article") return node.tagName === "ARTICLE";
   if (selector === "h2") return node.tagName === "H2";
   if (selector === "h3") return node.tagName === "H3";
@@ -526,4 +530,212 @@ test("failed lookups clear stale cards, out-of-order lookups are ignored, and ol
   assert.equal(app.state.getMatches()[0].title, "Draft 2 Book");
   assert.equal(byId.get("results").querySelectorAll("article").length, 1);
   assert.equal(byId.get("results").querySelectorAll("button[data-import-action]")[0].disabled, false);
+});
+
+const TYPE_ID = "33333333-3333-4333-8333-333333333333";
+const ENTITY_ID = "44444444-4444-4444-8444-444444444444";
+
+// Drives the real browser client against the real server, mocking only HomeBox and the metadata providers.
+async function startImportFlow(t, { bookMatches, mediaMatches } = {}) {
+  const writes = [];
+  const homebox = new HomeboxClient({
+    baseUrl: "http://homebox.test",
+    fetchImpl: async (url, options = {}) => {
+      if (url.endsWith("/api/v1/entity-types")) return Response.json([{ id: TYPE_ID, name: "Item", isLocation: false }]);
+      writes.push({ method: options.method, path: new URL(url).pathname, body: JSON.parse(options.body) });
+      return Response.json({ id: ENTITY_ID, assetId: "000-001", name: JSON.parse(options.body).name, tags: [] });
+    }
+  });
+  const lookup = matches => async () => {
+    if (matches) return structuredClone(matches);
+    throw new OperationalError("provider_no_match", "No match", { status: 404 });
+  };
+  const server = createApp({
+    homebox, bookLookup: lookup(bookMatches), mediaLookup: lookup(mediaMatches), logger: { info: () => {} }
+  }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  const { app, byId } = createFakeEnvironment({
+    fetchImpl: async (url, options) => {
+      if (url === "/api/health") return jsonResponse({ homebox: {}, features: { coverLookup: false } });
+      if (url === "/api/locations") return jsonResponse([{ id: BOX_A, name: "Box A" }]);
+      if (url.startsWith("/api/boxes/")) return jsonResponse({ box: { id: BOX_A, name: "Box A" }, items: [] });
+      return fetch(base + url, options);
+    }
+  });
+  await app.ready;
+  app.selectDestination(BOX_A);
+  const results = byId.get("results");
+
+  return {
+    writes,
+    message: byId.get("message"),
+    results,
+    async lookup(barcode) {
+      byId.get("isbn").value = barcode;
+      await app.lookup();
+    },
+    startIdentifierlessBook: () => app.startIdentifierlessBook(),
+    control(labelText) {
+      return results.querySelectorAll("label").find(label => label._textContent === labelText)?.children[0];
+    },
+    fill(labelText, value) {
+      const control = this.control(labelText);
+      assert.ok(control, `missing field: ${labelText}`);
+      control.value = value;
+      control.dispatch(control.tagName === "SELECT" ? "change" : "input");
+    },
+    async add() {
+      results.querySelectorAll("button[data-import-action]")[0].click();
+      const message = byId.get("message");
+      for (let turn = 0; turn < 200 && !/^Added /.test(message.textContent) && message.dataset.kind !== "error"; turn += 1) {
+        await new Promise(resolve => setTimeout(resolve, 5));
+      }
+      assert.match(message.textContent, /^Added /);
+    }
+  };
+}
+
+function expectedWrites({ name, description = "", quantity, manufacturer = "", identifier = "", identifierName = "Barcode", modelNumber = identifier, creators = "", released = "", image = "", mediaType, extraFields = [] }) {
+  const create = { name, description, parentId: BOX_A, quantity };
+  const notes = [
+    creators && `Creators: ${creators}`, released && `Released: ${released}`, image && `Image: ${image}`,
+    "Imported by HomeBox Importer"
+  ].filter(Boolean).join("\n");
+  const text = (fieldName, textValue) => ({ name: fieldName, type: "text", textValue });
+  return [
+    { method: "POST", path: "/api/v1/entities", body: { ...create, entityTypeId: TYPE_ID } },
+    { method: "PUT", path: `/api/v1/entities/${ENTITY_ID}`, body: {
+      id: ENTITY_ID, ...create, manufacturer, ...(modelNumber ? { modelNumber } : {}), notes,
+      ...(identifier ? { serialNumber: identifier } : {}),
+      fields: [
+        ...(identifier ? [text(identifierName, identifier)] : []),
+        text("Creators", creators), text("Media Type", mediaType), ...extraFields
+      ],
+      assetId: "000-001", tagIds: [], entityTypeId: TYPE_ID
+    } }
+  ];
+}
+
+const UPC = "012345678905";
+const ISBN = "9780306406157";
+
+for (const mediaType of ["Item", "Movie", "Video Game", "Music", "Book"]) {
+  test(`manual ${mediaType} with a retail barcode keeps every field and the quantity`, async t => {
+    const flow = await startImportFlow(t);
+    await flow.lookup(UPC);
+    flow.fill("Item type", mediaType);
+    flow.fill("Title", "Manual Thing");
+    flow.fill("Creator, artist, studio, or developer", "First Maker, Second Maker");
+    flow.fill("Publisher or manufacturer", "Maker Press");
+    flow.fill("Quantity", "3");
+    await flow.add();
+    assert.deepEqual(flow.writes, expectedWrites({
+      name: "Manual Thing", quantity: 3, manufacturer: "Maker Press", identifier: UPC,
+      creators: "First Maker, Second Maker", mediaType
+    }));
+  });
+}
+
+for (const { label, identifier, start } of [
+  { label: "with an unmatched ISBN", identifier: ISBN, start: flow => flow.lookup(ISBN) },
+  { label: "without an identifier", identifier: "", start: flow => flow.startIdentifierlessBook() }
+]) {
+  test(`manual book ${label} keeps every field and the quantity`, async t => {
+    const flow = await startImportFlow(t);
+    await start(flow);
+    flow.fill("Title", "Manual Book");
+    flow.fill("Subtitle", "A Subtitle");
+    flow.fill("Author(s), separated by commas", "A. Writer");
+    flow.fill("Publisher", "Book Press");
+    flow.fill("Published date or year", "1999");
+    flow.fill("Edition or printing", "Second");
+    flow.fill("Format", "Hardcover");
+    flow.fill("Quantity", "4");
+    await flow.add();
+    assert.deepEqual(flow.writes, expectedWrites({
+      name: "Manual Book: A Subtitle", quantity: 4, manufacturer: "Book Press", identifier, identifierName: "ISBN",
+      creators: "A. Writer", released: "1999", mediaType: "Book",
+      extraFields: [
+        { name: "Edition or Printing", type: "text", textValue: "Second" },
+        { name: "Format", type: "text", textValue: "Hardcover" }
+      ]
+    }));
+  });
+}
+
+const mediaMatch = {
+  provider: "UPCitemdb", providerId: UPC, barcode: UPC, title: "Provider Title", mediaType: "Video Game",
+  creators: [], manufacturer: "Provider Brand", modelNumber: "M-1", releaseDate: "", description: "Provider text",
+  imageUrl: "https://example.test/item.jpg", quantity: 1
+};
+
+for (const mediaType of ["Item", "Movie", "Video Game", "Music", "Book"]) {
+  test(`matched ${mediaType} can be retyped and edited before import`, async t => {
+    const flow = await startImportFlow(t, { mediaMatches: [mediaMatch] });
+    await flow.lookup(UPC);
+    flow.fill("Item type", mediaType);
+    flow.fill("Title", "Corrected Title");
+    flow.fill("Creator, artist, studio, or developer", "Corrected Maker");
+    flow.fill("Publisher or manufacturer", "Corrected Brand");
+    flow.fill("Model or catalog number", "M-2");
+    flow.fill("Release date or year", "2001");
+    flow.fill("Quantity", "5");
+    assert.equal(flow.results.querySelectorAll("h3")[0].textContent, "Corrected Title");
+    await flow.add();
+    assert.deepEqual(flow.writes, expectedWrites({
+      name: "Corrected Title", description: "Provider text", quantity: 5, manufacturer: "Corrected Brand",
+      identifier: UPC, modelNumber: "M-2", creators: "Corrected Maker", released: "2001",
+      image: "https://example.test/item.jpg", mediaType
+    }));
+  });
+}
+
+const bookMatch = {
+  provider: "Google Books", providerId: "volume", isbn: ISBN, title: "Catalog Title", subtitle: "",
+  authors: ["Catalog Author"], publisher: "Catalog Press", publishedDate: "2000", description: "Catalog text",
+  coverUrl: "https://example.test/book.jpg"
+};
+const editedBook = {
+  name: "Corrected Book: Corrected Subtitle", description: "Catalog text", quantity: 2, manufacturer: "Corrected Press",
+  identifier: ISBN, creators: "Corrected Author", released: "2002", image: "https://example.test/book.jpg"
+};
+
+for (const { mediaType, identifierName } of [
+  { mediaType: "Book", identifierName: "ISBN" },
+  { mediaType: "Music", identifierName: "Barcode" }
+]) {
+  test(`matched book saved as ${mediaType} keeps edited fields and the quantity`, async t => {
+    const flow = await startImportFlow(t, { bookMatches: [bookMatch] });
+    await flow.lookup(ISBN);
+    flow.fill("Item type", mediaType);
+    flow.fill("Title", "Corrected Book");
+    flow.fill("Subtitle", "Corrected Subtitle");
+    flow.fill("Author(s), separated by commas", "Corrected Author");
+    flow.fill("Publisher", "Corrected Press");
+    flow.fill("Published date or year", "2002");
+    flow.fill("Quantity", "2");
+    await flow.add();
+    assert.deepEqual(flow.writes, expectedWrites({ ...editedBook, identifierName, mediaType }));
+  });
+}
+
+test("an empty title or invalid quantity on a provider match writes nothing", async t => {
+  const flow = await startImportFlow(t, { mediaMatches: [mediaMatch] });
+  await flow.lookup(UPC);
+  const addButton = flow.results.querySelectorAll("button[data-import-action]")[0];
+
+  flow.fill("Quantity", "1.5");
+  addButton.click();
+  assert.match(flow.message.textContent, /whole number/);
+  assert.equal(flow.control("Quantity").focused, true);
+
+  flow.fill("Quantity", "1");
+  flow.fill("Title", "  ");
+  addButton.click();
+  assert.match(flow.message.textContent, /Enter a title/);
+  assert.equal(flow.control("Title").focused, true);
+  assert.deepEqual(flow.writes, []);
 });
