@@ -1,8 +1,10 @@
 import express from "express";
+import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
+import { parseLookupIdentifier } from "./barcode.js";
 import { lookupBook, normalizeIsbn } from "./books.js";
 import { validatedIsbn } from "./isbn.js";
-import { isValidGtin, lookupMedia, normalizeBarcode } from "./media.js";
+import { lookupMedia, normalizeBarcode } from "./media.js";
 import { HomeboxClient } from "./homebox.js";
 import { assertUuid, validateBookImport, validateItemImport } from "./import-validation.js";
 import { lookupBookCover } from "./vision.js";
@@ -165,10 +167,24 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
   });
 
   app.get("/api/lookup/:barcode", async (request, response, next) => {
-    const barcode = normalizeBarcode(request.params.barcode);
-    const isIsbn = /^(978|979)/.test(barcode) && isValidGtin(barcode);
-    await runLookup({ request, response, next, logger, workflow: isIsbn ? "book" : "media",
-      identifier: () => barcode, operation: async () => isIsbn ? asBookCandidates(await bookLookup(barcode), barcode) : mediaLookup(barcode) });
+    const parsed = parseLookupIdentifier(request.params.barcode, { format: request.query.format });
+    const isBook = parsed?.kind === "book";
+    await runLookup({
+      request,
+      response,
+      next,
+      logger,
+      workflow: isBook ? "book" : "media",
+      identifier: () => parsed?.identifier ?? "",
+      operation: async () => {
+        if (!parsed) {
+          throw new OperationalError("invalid_identifier", "Enter a valid ISBN, UPC, EAN, or GTIN barcode", { status: 400 });
+        }
+        return isBook
+          ? asBookCandidates(await bookLookup(parsed.identifier), parsed.identifier)
+          : mediaLookup(parsed.identifier);
+      }
+    });
   });
 
   app.post("/api/books/cover", async (request, response, next) => {
@@ -219,10 +235,14 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
     });
   });
 
+  app.use("/api", (_request, response) => {
+    response.status(404).json({ error: "API endpoint not found", code: "not_found" });
+  });
+
   const publicDirectory = fileURLToPath(new URL("../public", import.meta.url));
-  const indexFile = fileURLToPath(new URL("../public/index.html", import.meta.url));
+  const indexHtml = readFileSync(new URL("../public/index.html", import.meta.url), "utf8");
   app.use(express.static(publicDirectory));
-  app.get("/{*path}", (_request, response) => response.sendFile(indexFile));
+  app.get("/{*path}", (_request, response) => response.type("html").send(indexHtml));
   app.use((error, _request, response, _next) => {
     if (error.unexpected) logger.error?.(error.stack || "Unexpected lookup defect");
     response.status(error.status || 502).json({

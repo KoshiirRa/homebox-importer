@@ -1,25 +1,7 @@
+import { isValidIsbn, normalizeIsbn } from "./isbn.js";
+
 const SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
 const STOP_WORDS = new Set(["a", "an", "and", "book", "edition", "for", "game", "of", "roleplaying", "the"]);
-
-function normalizeIsbn(value) {
-  return String(value ?? "").replace(/[^0-9X]/gi, "").toUpperCase();
-}
-
-function isValidIsbn(value) {
-  const isbn = normalizeIsbn(value);
-  if (isbn.length === 10) {
-    const sum = [...isbn].reduce((total, character, index) => {
-      const number = character === "X" && index === 9 ? 10 : Number(character);
-      return total + number * (10 - index);
-    }, 0);
-    return Number.isFinite(sum) && sum % 11 === 0;
-  }
-  if (isbn.length === 13 && /^\d+$/.test(isbn)) {
-    const sum = [...isbn].reduce((total, character, index) => total + Number(character) * (index % 2 ? 3 : 1), 0);
-    return sum % 10 === 0;
-  }
-  return false;
-}
 
 function words(value) {
   return new Set(String(value ?? "")

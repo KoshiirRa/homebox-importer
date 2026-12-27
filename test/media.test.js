@@ -4,8 +4,21 @@ import { isValidGtin, lookupMedia, normalizeBarcode } from "../src/media.js";
 
 test("normalizes and validates retail barcodes", () => {
   assert.equal(normalizeBarcode("0 12345-67890 5"), "012345678905");
+  assert.equal(normalizeBarcode("item 012345678905"), "");
   assert.equal(isValidGtin("012345678905"), true);
   assert.equal(isValidGtin("012345678906"), false);
+});
+
+test("expands UPC-E barcodes before querying media providers", async () => {
+  const urls = [];
+  const fakeFetch = async url => {
+    urls.push(String(url));
+    if (new URL(url).hostname === "musicbrainz.org") return Response.json({ releases: [] });
+    return Response.json({ items: [{ upc: "042100005264", title: "Example Beverage", brand: "Example Co" }] });
+  };
+  const matches = await lookupMedia("04252614", fakeFetch);
+  assert.equal(matches[0].barcode, "042100005264");
+  assert.equal(urls.some(url => url.includes("upc=042100005264")), true);
 });
 
 test("uses Discogs first when a token is configured", async () => {
@@ -25,7 +38,7 @@ test("falls back through MusicBrainz to UPCitemdb and classifies a video game", 
   const calls = [];
   const fakeFetch = async (url, options = {}) => {
     calls.push({ url: String(url), options });
-    if (String(url).includes("musicbrainz.org")) return Response.json({ releases: [] });
+    if (new URL(url).hostname === "musicbrainz.org") return Response.json({ releases: [] });
     return Response.json({ items: [{ ean: "012345678905", title: "Example Nintendo Switch Video Game", brand: "Example Studio", category: "Video Games", images: ["https://example.test/game.jpg"] }] });
   };
   const matches = await lookupMedia("012345678905", fakeFetch);

@@ -1,10 +1,12 @@
 export function normalizeIsbn(value) {
-  return String(value ?? "").replace(/[^0-9X]/gi, "").toUpperCase();
+  const trimmed = String(value ?? "").trim();
+  if (!/^\d[\d\s-]*[\dXx]$/.test(trimmed)) return "";
+  return trimmed.replace(/[\s-]+/g, "").toUpperCase();
 }
 
 export function isValidIsbn(value) {
   const isbn = normalizeIsbn(value);
-  if (isbn.length === 10) {
+  if (isbn.length === 10 && /^\d{9}[\dX]$/.test(isbn)) {
     const sum = [...isbn].reduce((total, character, index) => {
       const number = character === "X" && index === 9 ? 10 : Number(character);
       return total + number * (10 - index);

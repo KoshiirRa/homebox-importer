@@ -1,6 +1,6 @@
+import { parseRetailBarcode } from "./barcode.js";
 import { composeBookName } from "./candidate.js";
-import { isbn13Key, isValidIsbn, normalizeIsbn } from "./isbn.js";
-import { isValidGtin, normalizeBarcode } from "./media.js";
+import { isbn13Key, isValidIsbn, normalizeIsbn, validatedIsbn } from "./isbn.js";
 import { OperationalError } from "./operational-errors.js";
 
 // HomeBox v0.26.2 Ent schema limits (UTF-8 bytes).
@@ -230,12 +230,12 @@ export function validateItemImport({ item, parentId }) {
   if (typeof item.barcode !== "string" || !item.barcode.trim()) {
     throw invalidField("barcode", "Item barcode is required", { code: "invalid_identifier" });
   }
-  const normalizedGtin = normalizeBarcode(item.barcode);
-  const normalizedIsbn = normalizeIsbn(item.barcode);
+  const retailBarcode = parseRetailBarcode(item.barcode);
+  const normalizedIsbn = validatedIsbn(item.barcode);
   let barcode = "";
-  if (isValidGtin(normalizedGtin)) {
-    barcode = normalizedGtin;
-  } else if (isValidIsbn(normalizedIsbn)) {
+  if (retailBarcode) {
+    barcode = retailBarcode;
+  } else if (normalizedIsbn) {
     barcode = normalizedIsbn;
   } else {
     throw invalidField("barcode", "Item barcode must be a valid UPC, EAN, GTIN, or ISBN", { code: "invalid_identifier" });
