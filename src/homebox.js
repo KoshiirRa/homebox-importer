@@ -1,28 +1,185 @@
-const trimTrailingSlash = value => value.replace(/\/+$/, "");
-// HomeBox v0.26.2's DetailsMixin sets description.MaxLen(1000). Ent counts UTF-8 bytes.
-const HOMEBOX_DESCRIPTION_BYTES = 1000;
+import {
+  assertUuid,
+  composeBookName,
+  HOMEBOX_DESCRIPTION_BYTES,
+  HOMEBOX_FIELD_TEXT_BYTES,
+  HOMEBOX_NAME_BYTES,
+  HOMEBOX_NOTES_BYTES,
+  HOMEBOX_SHORT_TEXT_BYTES,
+  isValidUuid,
+  truncateUtf8,
+  utf8ByteLength,
+  validateExtraFields,
+  validateQuantity,
+  validateStringArray
+} from "./import-validation.js";
+import { OperationalError } from "./operational-errors.js";
 
-export function truncateUtf8(value, maxBytes = HOMEBOX_DESCRIPTION_BYTES) {
-  const text = String(value ?? "");
-  const encoder = new TextEncoder();
-  if (encoder.encode(text).byteLength <= maxBytes) return text;
-  let result = "";
-  let byteLength = 0;
-  for (const character of text) {
-    const characterBytes = encoder.encode(character).byteLength;
-    if (byteLength + characterBytes > maxBytes) break;
-    result += character;
-    byteLength += characterBytes;
+export { truncateUtf8 };
+
+const trimTrailingSlash = value => value.replace(/\/+$/, "");
+const TRANSIENT_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+export class HomeboxHttpError extends Error {
+  constructor(status, message, { cause } = {}) {
+    super(message, { cause });
+    this.name = "HomeboxHttpError";
+    this.status = status;
   }
-  return result;
+}
+
+export class HomeboxPartialCreateError extends OperationalError {
+  constructor(entity, { cause } = {}) {
+    super(
+      "import_incomplete",
+      "Created the item in HomeBox, but saving its full details failed. Do not submit again—update the existing record in HomeBox.",
+      {
+        status: 207,
+        cause,
+        details: {
+          partial: true,
+          entityId: entity.id,
+          assetId: entity.assetId || "",
+          entity
+        }
+      }
+    );
+    this.name = "HomeboxPartialCreateError";
+    this.entity = entity;
+    this.entityId = entity.id;
+  }
+}
+
+export function isTransientHomeboxError(error) {
+  if (!error) return false;
+  if (error instanceof HomeboxHttpError) {
+    return TRANSIENT_HTTP_STATUSES.has(error.status);
+  }
+  if (error instanceof OperationalError) return false;
+  // Network/transport errors from fetch (TypeError, AbortError, socket errors) have no HTTP status.
+  return typeof error.status !== "number";
+}
+
+function sleep(ms) {
+  return ms > 0 ? new Promise(resolve => setTimeout(resolve, ms)) : Promise.resolve();
+}
+
+function validateOptionalText(value, field) {
+  if (value === undefined || value === null) return "";
+  if (typeof value !== "string") {
+    throw new OperationalError("invalid_input", `${field} must be a string`, {
+      status: 400,
+      details: { field }
+    });
+  }
+  return value;
+}
+
+export function prepareInventoryItemPayloads({
+  title,
+  creators = [],
+  description = "",
+  barcode = "",
+  manufacturer = "",
+  modelNumber = "",
+  releaseDate = "",
+  parentId = null,
+  imageUrl = "",
+  mediaType = "Item",
+  quantity = 1,
+  identifierName = "Barcode",
+  extraFields = []
+}) {
+  if (typeof title !== "string" || !title.trim()) {
+    throw new OperationalError("invalid_input", "Item title is required", {
+      status: 400,
+      details: { field: "title" }
+    });
+  }
+  const normalizedTitle = title.trim();
+  if (utf8ByteLength(normalizedTitle) > HOMEBOX_NAME_BYTES) {
+    throw new OperationalError("invalid_input", `Item title must be ${HOMEBOX_NAME_BYTES} bytes or fewer`, {
+      status: 400,
+      details: { field: "title" }
+    });
+  }
+
+  let resolvedParentId = null;
+  if (parentId !== undefined && parentId !== null && parentId !== "") {
+    resolvedParentId = assertUuid(parentId, "parentId", "Destination ID");
+  }
+
+  const normalizedCreators = validateStringArray(creators, "creators");
+  const resolvedQuantity = validateQuantity(quantity, "quantity");
+  const boundedDescription = truncateUtf8(validateOptionalText(description, "description"), HOMEBOX_DESCRIPTION_BYTES);
+  const normalizedBarcode = validateOptionalText(barcode, "barcode").trim();
+  const boundedManufacturer = truncateUtf8(validateOptionalText(manufacturer, "manufacturer").trim(), HOMEBOX_SHORT_TEXT_BYTES);
+  const normalizedModelNumber = validateOptionalText(modelNumber, "modelNumber").trim();
+  const normalizedReleaseDate = validateOptionalText(releaseDate, "releaseDate").trim();
+  const normalizedImageUrl = validateOptionalText(imageUrl, "imageUrl").trim();
+  const normalizedMediaType = validateOptionalText(mediaType, "mediaType").trim() || "Item";
+  const normalizedIdentifierName = validateOptionalText(identifierName, "identifierName").trim() || "Barcode";
+  const validatedExtraFields = validateExtraFields(extraFields, "extraFields");
+
+  const boundedModelNumber = truncateUtf8(normalizedModelNumber || normalizedBarcode, HOMEBOX_SHORT_TEXT_BYTES);
+  const boundedSerialNumber = truncateUtf8(normalizedBarcode, HOMEBOX_SHORT_TEXT_BYTES);
+
+  const rawNotes = [
+    normalizedCreators.length ? `Creators: ${normalizedCreators.join(", ")}` : "",
+    normalizedReleaseDate ? `Released: ${normalizedReleaseDate}` : "",
+    normalizedImageUrl ? `Image: ${normalizedImageUrl}` : "",
+    "Imported by HomeBox Importer"
+  ].filter(Boolean).join("\n");
+  const boundedNotes = truncateUtf8(rawNotes, HOMEBOX_NOTES_BYTES);
+
+  const fields = [
+    ...(boundedSerialNumber ? [{
+      name: truncateUtf8(normalizedIdentifierName, HOMEBOX_SHORT_TEXT_BYTES),
+      type: "text",
+      textValue: truncateUtf8(boundedSerialNumber, HOMEBOX_FIELD_TEXT_BYTES)
+    }] : []),
+    {
+      name: "Creators",
+      type: "text",
+      textValue: truncateUtf8(normalizedCreators.join(", "), HOMEBOX_FIELD_TEXT_BYTES)
+    },
+    {
+      name: "Media Type",
+      type: "text",
+      textValue: truncateUtf8(normalizedMediaType, HOMEBOX_FIELD_TEXT_BYTES)
+    },
+    ...validatedExtraFields
+  ];
+
+  return {
+    create: {
+      name: normalizedTitle,
+      description: boundedDescription,
+      parentId: resolvedParentId,
+      quantity: resolvedQuantity
+    },
+    update: {
+      name: normalizedTitle,
+      description: boundedDescription,
+      parentId: resolvedParentId,
+      quantity: resolvedQuantity,
+      manufacturer: boundedManufacturer,
+      ...(boundedModelNumber ? { modelNumber: boundedModelNumber } : {}),
+      notes: boundedNotes,
+      ...(boundedSerialNumber ? { serialNumber: boundedSerialNumber } : {}),
+      fields
+    }
+  };
 }
 
 export class HomeboxClient {
-  constructor({ baseUrl, apiKey, fetchImpl = fetch }) {
+  constructor({ baseUrl, apiKey, fetchImpl = fetch, putRetries = 2, putRetryDelayMs = 150 }) {
     if (!baseUrl) throw new Error("HOMEBOX_URL is required");
     this.baseUrl = trimTrailingSlash(baseUrl);
     this.apiKey = apiKey;
     this.fetch = fetchImpl;
+    this.putRetries = Math.max(0, Number.isInteger(putRetries) ? putRetries : 2);
+    this.putRetryDelayMs = Math.max(0, Number.isFinite(putRetryDelayMs) ? putRetryDelayMs : 150);
   }
 
   async request(path, options = {}) {
@@ -44,7 +201,7 @@ export class HomeboxClient {
     }
     if (!response.ok) {
       const detail = typeof body === "object" ? JSON.stringify(body) : body;
-      throw new Error(`HomeBox ${response.status}: ${detail || response.statusText}`);
+      throw new HomeboxHttpError(response.status, `HomeBox ${response.status}: ${detail || response.statusText}`);
     }
     return body;
   }
@@ -59,12 +216,15 @@ export class HomeboxClient {
 
   async entities({ page = 1, pageSize = 500, parentIds = [] } = {}) {
     const params = new URLSearchParams({ page: String(page), pageSize: String(pageSize) });
-    for (const parentId of parentIds) params.append("parentIds", parentId);
+    for (const parentId of parentIds) {
+      params.append("parentIds", assertUuid(parentId, "parentIds", "Parent ID"));
+    }
     return this.request(`/v1/entities?${params}`);
   }
 
-  entity(id) {
-    return this.request(`/v1/entities/${encodeURIComponent(id)}`);
+  async entity(id) {
+    const validId = assertUuid(id, "id", "Entity ID");
+    return this.request(`/v1/entities/${encodeURIComponent(validId)}`);
   }
 
   customFieldNames() {
@@ -96,17 +256,19 @@ export class HomeboxClient {
     return paths;
   }
 
-  updateEntity(id, payload) {
-    return this.request(`/v1/entities/${encodeURIComponent(id)}`, {
+  async updateEntity(id, payload) {
+    const validId = assertUuid(id, "id", "Entity ID");
+    return this.request(`/v1/entities/${encodeURIComponent(validId)}`, {
       method: "PUT",
       body: JSON.stringify(payload)
     });
   }
 
   async boxContents(id) {
+    const validId = assertUuid(id, "id", "Box ID");
     const [box, result] = await Promise.all([
-      this.entity(id),
-      this.entities({ parentIds: [id] })
+      this.entity(validId),
+      this.entities({ parentIds: [validId] })
     ]);
     const children = Array.isArray(result) ? result : result?.items ?? [];
     return {
@@ -164,12 +326,20 @@ export class HomeboxClient {
     return preferred?.id ?? null;
   }
 
-  async createBook({ title, subtitle = "", authors = [], description = "", isbn = "", publisher = "", publishedDate = "", edition = "", format = "", alternateIdentifierType = "", alternateIdentifier = "", parentId, coverUrl = "" }) {
-    const normalizedTitle = title.trim();
-    const normalizedSubtitle = subtitle.trim();
-    const inventoryTitle = normalizedSubtitle && !normalizedTitle.toLocaleLowerCase().includes(normalizedSubtitle.toLocaleLowerCase())
-      ? `${normalizedTitle}${/[:\-–—]\s*$/.test(normalizedTitle) ? " " : ": "}${normalizedSubtitle}`
-      : normalizedTitle;
+  async createBook({ title, subtitle = "", authors = [], description = "", isbn = "", publisher = "", publishedDate = "", edition = "", format = "", alternateIdentifierType = "", alternateIdentifier = "", parentId, coverUrl = "", quantity = 1 }) {
+    if (typeof title !== "string" || !title.trim()) {
+      throw new OperationalError("invalid_input", "Book title is required", {
+        status: 400,
+        details: { field: "title" }
+      });
+    }
+    const normalizedSubtitle = validateOptionalText(subtitle, "subtitle");
+    const inventoryTitle = composeBookName(title, normalizedSubtitle);
+    const normalizedEdition = validateOptionalText(edition, "edition").trim();
+    const normalizedFormat = validateOptionalText(format, "format").trim();
+    const normalizedAltType = validateOptionalText(alternateIdentifierType, "alternateIdentifierType").trim();
+    const normalizedAltId = validateOptionalText(alternateIdentifier, "alternateIdentifier").trim();
+
     return this.createInventoryItem({
       title: inventoryTitle,
       creators: authors,
@@ -181,65 +351,71 @@ export class HomeboxClient {
       parentId,
       imageUrl: coverUrl,
       mediaType: "Book",
+      quantity,
       identifierName: "ISBN",
       extraFields: [
-        edition ? { name: "Edition or Printing", type: "text", textValue: edition } : null,
-        format ? { name: "Format", type: "text", textValue: format } : null,
-        alternateIdentifier ? {
+        normalizedEdition ? { name: "Edition or Printing", type: "text", textValue: normalizedEdition } : null,
+        normalizedFormat ? { name: "Format", type: "text", textValue: normalizedFormat } : null,
+        normalizedAltId ? {
           name: "Other Identifier", type: "text",
-          textValue: alternateIdentifierType ? `${alternateIdentifierType}: ${alternateIdentifier}` : alternateIdentifier
+          textValue: normalizedAltType ? `${normalizedAltType}: ${normalizedAltId}` : normalizedAltId
         } : null
       ].filter(Boolean)
     });
   }
 
-  async createInventoryItem({ title, creators = [], description = "", barcode = "", manufacturer = "", modelNumber = "", releaseDate = "", parentId, imageUrl = "", mediaType = "Item", quantity = 1, identifierName = "Barcode", extraFields = [] }) {
+  async createInventoryItem(input) {
+    // Validate and bound all fields before any HomeBox request so invalid input causes zero writes.
+    const prepared = prepareInventoryItemPayloads(input);
     const entityTypeId = await this.defaultItemTypeId();
-    const resolvedQuantity = Math.max(1, Number.parseInt(quantity, 10) || 1);
-    const boundedDescription = truncateUtf8(description);
     const created = await this.request("/v1/entities", {
       method: "POST",
       body: JSON.stringify({
-        name: title,
-        description: boundedDescription,
-        parentId: parentId || null,
-        quantity: resolvedQuantity,
+        ...prepared.create,
         ...(entityTypeId ? { entityTypeId } : {})
       })
     });
 
-    const notes = [
-      creators.length ? `Creators: ${creators.join(", ")}` : "",
-      releaseDate ? `Released: ${releaseDate}` : "",
-      imageUrl ? `Image: ${imageUrl}` : "",
-      "Imported by HomeBox Importer"
-    ].filter(Boolean).join("\n");
+    if (!isValidUuid(created?.id)) {
+      throw new OperationalError("homebox_failure", "HomeBox returned an invalid entity ID", { status: 502 });
+    }
 
     const update = {
       id: created.id,
-      name: title,
-      description: boundedDescription,
-      parentId: parentId || null,
-      quantity: resolvedQuantity,
+      ...prepared.update,
       assetId: created.assetId || "",
-      manufacturer,
-      ...(modelNumber || barcode ? { modelNumber: modelNumber || barcode } : {}),
-      notes,
-      ...(barcode ? { serialNumber: barcode } : {}),
-      tagIds: created.tags?.map(tag => tag.id) ?? [],
-      fields: [
-        ...(barcode ? [{ name: identifierName, type: "text", textValue: barcode }] : []),
-        { name: "Creators", type: "text", textValue: creators.join(", ") },
-        { name: "Media Type", type: "text", textValue: mediaType },
-        ...extraFields
-      ]
+      tagIds: created.tags?.map(tag => tag.id) ?? []
     };
     const resolvedTypeId = entityTypeId || created.entityType?.id;
     if (resolvedTypeId) update.entityTypeId = resolvedTypeId;
 
-    return this.request(`/v1/entities/${created.id}`, {
-      method: "PUT",
-      body: JSON.stringify(update)
-    });
+    const maxAttempts = this.putRetries + 1;
+    let lastError;
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      try {
+        return await this.request(`/v1/entities/${encodeURIComponent(created.id)}`, {
+          method: "PUT",
+          body: JSON.stringify(update)
+        });
+      } catch (error) {
+        lastError = error;
+        if (attempt < maxAttempts && isTransientHomeboxError(error)) {
+          await sleep(this.putRetryDelayMs);
+          continue;
+        }
+        break;
+      }
+    }
+
+    throw new HomeboxPartialCreateError(
+      {
+        id: created.id,
+        assetId: created.assetId || "",
+        name: created.name || prepared.create.name,
+        quantity: prepared.create.quantity,
+        parentId: prepared.create.parentId
+      },
+      { cause: lastError }
+    );
   }
 }
