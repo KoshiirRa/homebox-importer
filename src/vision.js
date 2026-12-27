@@ -1,5 +1,6 @@
 import { isbn13Key, selectCatalogIsbn, validatedIsbn } from "./isbn.js";
-import { OperationalError, providerAttempt } from "./operational-errors.js";
+import { OperationalError } from "./operational-errors.js";
+import { allProvidersFailed, attemptProvider, providerObject, ProviderUnavailable } from "./provider-lookup.js";
 import { searchBraveBooks } from "./brave.js";
 import { extractGeminiBookMetadata } from "./gemini.js";
 
@@ -26,8 +27,8 @@ export function extractOcr(annotation = {}) {
     if (text) structuredLines.push({ text, words, confidence: paragraph.confidence ?? block.confidence ?? null, boundingBox: paragraph.boundingBox ?? block.boundingBox ?? null });
   }
   const text = annotation.fullTextAnnotation?.text || annotation.textAnnotations?.[0]?.description || structuredLines.map(line => line.text).join("\n");
-  const fallbackLines = String(text).split(/\r?\n/).map(value => value.replace(/\s+/g, " ").trim()).filter(Boolean);
-  return { text: String(text), lines: structuredLines.length ? structuredLines : fallbackLines.map(value => ({ text: value, words: [], confidence: null, boundingBox: null })) };
+  const fallbackLines = text.split(/\r?\n/).map(value => value.replace(/\s+/g, " ").trim()).filter(Boolean);
+  return { text, lines: structuredLines.length ? structuredLines : fallbackLines.map(value => ({ text: value, words: [], confidence: null, boundingBox: null })) };
 }
 
 export function buildCoverQueries(ocr) {
@@ -111,8 +112,16 @@ function openLibraryMatch(book, scannedIsbn) {
   return { provider: "Open Library cover search", providerId: book.key ?? "", isbn, title: book.title ?? "Untitled book", subtitle: book.subtitle ?? "", authors: book.author_name ?? [], publisher: book.publisher?.[0] ?? "", publishedDate: book.first_publish_year ? String(book.first_publish_year) : "", description: "", coverUrl: book.cover_i ? `https://covers.openlibrary.org/b/id/${book.cover_i}-M.jpg` : "" };
 }
 
-async function responseJson(response) { if (!response?.ok) return null; try { return await response.json(); } catch { return null; } }
-async function safeFetch(fetchImpl, ...args) { try { return await fetchImpl(...args); } catch { return null; } }
+function coverCandidates(items, map) {
+  return items.map(item => {
+    const candidate = map(item);
+    if (typeof candidate.title !== "string" || typeof candidate.subtitle !== "string"
+      || typeof candidate.description !== "string" || !Array.isArray(candidate.authors)) {
+      throw new TypeError("Expected catalog title, description, and authors");
+    }
+    return candidate;
+  });
+}
 function geminiQueries(metadata) {
   if (!metadata?.title) return [];
   return [{ title: metadata.title, author: metadata.authors?.[0] ?? "" }];
@@ -148,19 +157,30 @@ export async function lookupBookCover(image, barcode, fetchImpl = fetch, { apiKe
   const { content, mimeType } = imageContent(image);
   const attempts = [];
   let ocr = { text: "", lines: [] };
+  let ocrQueries = [];
   if (apiKey) {
-    const visionResponse = await safeFetch(fetchImpl, "https://vision.googleapis.com/v1/images:annotate", { method: "POST", headers: { "content-type": "application/json", "x-goog-api-key": apiKey }, body: JSON.stringify({ requests: [{ image: { content }, features: [{ type: "TEXT_DETECTION", maxResults: 1 }] }] }) });
-    const visionData = await responseJson(visionResponse);
-    const annotation = visionData?.responses?.[0];
-    if (visionData && !annotation?.error) {
+    const vision = await attemptProvider("Google Cloud Vision", () => fetchImpl("https://vision.googleapis.com/v1/images:annotate", {
+      method: "POST",
+      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+      body: JSON.stringify({ requests: [{ image: { content }, features: [{ type: "TEXT_DETECTION", maxResults: 1 }] }] })
+    }), data => {
+      const annotation = providerObject(data.responses[0]);
+      if (annotation.error) throw new ProviderUnavailable();
       ocr = extractOcr(annotation);
-      attempts.push(providerAttempt("Google Cloud Vision", ocr.lines.length ? "matched" : "no_text"));
-    } else attempts.push(providerAttempt("Google Cloud Vision", "unavailable"));
+      return buildCoverQueries(ocr);
+    }, { emptyOutcome: "no_text" });
+    attempts.push(vision.attempt);
+    ocrQueries = vision.value ?? [];
   }
   const gemini = await extractGeminiBookMetadata(content, fetchImpl, { apiKey: geminiApiKey, model: geminiModel, mimeType });
   if (gemini.attempt) attempts.push(gemini.attempt);
-  const queries = mergeQueries(geminiQueries(gemini.metadata), buildCoverQueries(ocr));
-  if (!queries.length) throw new OperationalError("cover_no_text", "No readable cover text was found", { status: 404, attempts });
+  const queries = mergeQueries(geminiQueries(gemini.metadata), ocrQueries);
+  if (!queries.length) {
+    if (allProvidersFailed(attempts)) {
+      throw new OperationalError("provider_unavailable", "Cover text extraction is temporarily unavailable", { status: 502, attempts });
+    }
+    throw new OperationalError("cover_no_text", "No readable cover text was found", { status: 404, attempts });
+  }
   const isbn = validatedIsbn(barcode);
   const calls = queries.flatMap(query => {
     const google = new URL("https://www.googleapis.com/books/v1/volumes");
@@ -172,16 +192,26 @@ export async function lookupBookCover(image, barcode, fetchImpl = fetch, { apiKe
     const open = new URL("https://openlibrary.org/search.json");
     open.searchParams.set("title", query.title); if (query.author) open.searchParams.set("author", query.author);
     open.searchParams.set("fields", "key,title,subtitle,author_name,publisher,first_publish_year,cover_i,isbn"); open.searchParams.set("limit", String(RESULTS_PER_QUERY));
-    return [safeFetch(fetchImpl, google).then(responseJson).then(data => ({ query, provider: "Google Books", candidates: (data?.items ?? []).map(item => googleMatch(item, isbn)), available: Boolean(data) })), safeFetch(fetchImpl, open, { headers: { "User-Agent": "HomeBox-Importer/0.1 (personal inventory application)" } }).then(responseJson).then(data => ({ query, provider: "Open Library", candidates: (data?.docs ?? []).map(book => openLibraryMatch(book, isbn)), available: Boolean(data) }))];
+    const openOptions = { headers: { "User-Agent": "HomeBox-Importer/0.1 (personal inventory application)" } };
+    return [
+      attemptProvider("Google Books", () => fetchImpl(google), data => coverCandidates(
+        data.items === undefined && data.totalItems === 0 ? [] : data.items, item => googleMatch(item, isbn)
+      )).then(result => ({ query, ...result })),
+      attemptProvider("Open Library", () => fetchImpl(open, openOptions), data =>
+        coverCandidates(data.docs, book => openLibraryMatch(book, isbn))
+      ).then(result => ({ query, ...result }))
+    ];
   });
   const results = await Promise.all(calls);
-  for (const result of results) attempts.push(providerAttempt(result.provider, result.available ? (result.candidates.length ? "matched" : "no_match") : "unavailable"));
-  const braveMatches = braveSearchApiKey ? await searchBraveBooks({ isbn, text: queries[0].title }, fetchImpl, { apiKey: braveSearchApiKey }) : [];
-  if (braveSearchApiKey) attempts.push(providerAttempt("Brave Search", braveMatches.length ? "matched" : "no_match"));
+  const catalogAttempts = results.map(result => result.attempt);
+  const braveMatches = braveSearchApiKey
+    ? await searchBraveBooks({ isbn, text: queries[0].title }, fetchImpl, { apiKey: braveSearchApiKey, attempts: catalogAttempts })
+    : [];
+  attempts.push(...catalogAttempts);
   const geminiQuery = gemini.metadata ? geminiQueries(gemini.metadata)[0] : null;
   const scannedKey = isbn13Key(isbn);
-  const ranked = [...results, { query: queries[0], candidates: braveMatches }]
-    .flatMap(result => result.candidates.map(candidate => {
+  const ranked = [...results, { query: queries[0], value: braveMatches }]
+    .flatMap(result => (result.value ?? []).map(candidate => {
       const query = geminiQuery ?? result.query;
       return { candidate, query, score: scoreCoverCandidate(candidate, query, isbn) };
     }))
@@ -200,6 +230,12 @@ export async function lookupBookCover(image, barcode, fetchImpl = fetch, { apiKe
   }
   const matches = [...unique.values()].slice(0, 8);
   const draft = manualDraft(ocr, queries, gemini.metadata);
-  if (!matches.length) throw new OperationalError("cover_no_match", "No trustworthy catalog match was found", { status: 404, attempts, details: { text: ocr.text, lines: ocr.lines, draft } });
+  if (!matches.length) {
+    const details = { text: ocr.text, lines: ocr.lines, draft };
+    if (allProvidersFailed(catalogAttempts)) {
+      throw new OperationalError("provider_unavailable", "Catalog providers are temporarily unavailable", { status: 502, attempts, details });
+    }
+    throw new OperationalError("cover_no_match", "No trustworthy catalog match was found", { status: 404, attempts, details });
+  }
   return { text: ocr.text, lines: ocr.lines, draft, matches };
 }

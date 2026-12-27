@@ -792,3 +792,28 @@ test("manual fallback routes ISBN-10 with X to book form, 978-prefix UPC to item
   assert.equal(byId.get("results").querySelectorAll("h3")[0].textContent, "Add item details");
   assert.equal(app.state.getMatches()[0].barcode, "012000000003");
 });
+
+test("opens editable book and item drafts when metadata providers are unavailable", async () => {
+  const fetchImpl = async url => {
+    if (url === "/api/health") return jsonResponse({ homebox: { version: "0.26.2" }, features: { coverLookup: true } });
+    if (url === "/api/locations") return jsonResponse([]);
+    return jsonResponse({ code: "provider_unavailable", error: "Metadata unavailable" }, 502);
+  };
+  const { app, byId } = createFakeEnvironment({ fetchImpl });
+  await app.ready;
+  const cases = [
+    ["9780306406157", "Add book details", "isbn", false],
+    ["012345678905", "Add item details", "barcode", true]
+  ];
+  for (const [barcode, heading, field, coverHidden] of cases) {
+    byId.get("isbn").value = barcode;
+    await app.lookup();
+    const results = byId.get("results");
+    assert.equal(results.querySelectorAll("h3")[0].textContent, heading);
+    assert.equal(results.querySelectorAll("input")[0].focused, true);
+    assert.equal(byId.get("cover-fallback").hidden, coverHidden);
+    assert.match(byId.get("message").textContent, /Metadata providers are temporarily unavailable/);
+    assert.equal(app.state.getMatches()[0][field], barcode);
+    assert.equal(app.state.getMatches()[0].provenance, "manual_after_provider_unavailable");
+  }
+});

@@ -76,7 +76,15 @@ test("returns the manual-entry condition when every provider cannot be reached",
 
   await assert.rejects(
     () => lookupBook("9789190079249", fakeFetch),
-    /No book metadata found for ISBN 9789190079249/
+    {
+      code: "provider_unavailable",
+      status: 502,
+      attempts: [
+        { provider: "Google Books", outcome: "unavailable" },
+        { provider: "Open Library", outcome: "unavailable" },
+        { provider: "Open Library", outcome: "unavailable" }
+      ]
+    }
   );
 });
 
@@ -274,4 +282,46 @@ test("ranks an exact-ISBN Brave fallback above an unverified catalog candidate",
   assert.equal(result[0].provider, "Brave Search");
   assert.equal(result[0].isbn, "9781802812183");
   assert.equal(result[1].isbn, "");
+});
+
+test("isolates book parsing and mapping errors through to a Brave Search match", async () => {
+  const fakeFetch = async input => {
+    const url = new URL(input);
+    if (url.hostname === "www.googleapis.com") return new Response("not JSON");
+    if (url.pathname === "/api/books") return Response.json({ "ISBN:9789190079249": { authors: {} } });
+    if (url.hostname === "openlibrary.org") return Response.json({ docs: [null] });
+    if (url.hostname === "api.hardcover.app") return Response.json({ errors: [{ message: "Unavailable" }] });
+    if (url.hostname === "api2.isbndb.com") return new Response(null, { status: 429 });
+    return Response.json({ web: { results: [{ title: "Fallback Book", url: "https://example.test/9789190079249" }] } });
+  };
+  const [match] = await lookupBook("9789190079249", fakeFetch, {
+    hardcoverApiToken: "test-token", isbnDbApiKey: "test-key", braveSearchApiKey: "test-key"
+  });
+  assert.equal(match.provider, "Brave Search");
+});
+
+test("distinguishes book outages and malformed responses from a genuine empty search", async () => {
+  for (const hasEmptySearch of [false, true]) {
+    const fakeFetch = async input => {
+      const url = new URL(input);
+      if (url.hostname === "www.googleapis.com") return new Response("not JSON");
+      if (url.pathname === "/api/books") return new Response(null, { status: 503 });
+      if (url.hostname === "openlibrary.org") return Response.json({ docs: hasEmptySearch ? [] : [null] });
+      if (url.hostname === "api.hardcover.app") return Response.json({ data: { editions: [] }, errors: [{ message: "Unavailable" }] });
+      return new Response(null, { status: 429 });
+    };
+    await assert.rejects(() => lookupBook("9789190079249", fakeFetch, {
+      hardcoverApiToken: "test-token", braveSearchApiKey: "test-key"
+    }), {
+      code: hasEmptySearch ? "provider_no_match" : "provider_unavailable",
+      status: hasEmptySearch ? 404 : 502,
+      attempts: [
+        { provider: "Google Books", outcome: "invalid_response" },
+        { provider: "Open Library", outcome: "unavailable" },
+        { provider: "Open Library", outcome: hasEmptySearch ? "no_match" : "invalid_response" },
+        { provider: "Hardcover", outcome: "unavailable" },
+        { provider: "Brave Search", outcome: "unavailable" }
+      ]
+    });
+  }
 });

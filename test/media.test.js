@@ -89,3 +89,49 @@ test("classifies UPCitemdb products by category segments and specific title term
     assert.equal(match.mediaType, expected, `${title} | ${category}`);
   }
 });
+
+test("continues past a Discogs 429 and a MusicBrainz network failure", async () => {
+  const fakeFetch = async url => {
+    switch (new URL(url).hostname) {
+      case "api.discogs.com": return new Response(null, { status: 429 });
+      case "musicbrainz.org": throw new TypeError("offline");
+      default: return Response.json({ items: [{ title: "Fallback item" }] });
+    }
+  };
+  const [match] = await lookupMedia("012345678905", fakeFetch, { discogsToken: "test-token" });
+  assert.equal(match.provider, "UPCitemdb");
+  assert.equal(match.title, "Fallback item");
+});
+
+test("returns provider_unavailable when media providers fail HTTP, parsing, or mapping", async () => {
+  const fakeFetch = async url => {
+    switch (new URL(url).hostname) {
+      case "api.discogs.com": return new Response("not JSON");
+      case "musicbrainz.org": return Response.json({ releases: [{ "artist-credit": {} }] });
+      default: return new Response(null, { status: 429 });
+    }
+  };
+  await assert.rejects(() => lookupMedia("012345678905", fakeFetch, { discogsToken: "test-token" }), {
+    code: "provider_unavailable",
+    status: 502,
+    attempts: [
+      { provider: "Discogs", outcome: "invalid_response" },
+      { provider: "MusicBrainz", outcome: "invalid_response" },
+      { provider: "UPCitemdb", outcome: "unavailable" }
+    ]
+  });
+});
+
+test("counts UPCitemdb's 404 as a genuine miss when other providers fail", async () => {
+  const fakeFetch = async url => new URL(url).hostname === "musicbrainz.org"
+    ? new Response("not JSON")
+    : new Response(null, { status: 404 });
+  await assert.rejects(() => lookupMedia("012345678905", fakeFetch), {
+    code: "provider_no_match",
+    status: 404,
+    attempts: [
+      { provider: "MusicBrainz", outcome: "invalid_response" },
+      { provider: "UPCitemdb", outcome: "no_match" }
+    ]
+  });
+});

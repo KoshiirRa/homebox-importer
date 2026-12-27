@@ -1,4 +1,4 @@
-import { providerAttempt } from "./operational-errors.js";
+import { attemptProvider, providerObject } from "./provider-lookup.js";
 
 export const DEFAULT_GEMINI_MODEL = "gemini-2.5-flash";
 
@@ -54,42 +54,32 @@ export function validateGeminiMetadata(value) {
   return metadata;
 }
 
-async function responseJson(response) {
-  if (!response?.ok) return null;
-  try { return await response.json(); } catch { return null; }
-}
-
 export async function extractGeminiBookMetadata(content, fetchImpl = fetch, { apiKey = "", model = DEFAULT_GEMINI_MODEL, mimeType = "image/jpeg" } = {}) {
   if (!apiKey) return { metadata: null, attempt: null };
   const selectedModel = clean(model, 100) || DEFAULT_GEMINI_MODEL;
   const endpoint = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(selectedModel)}:generateContent`;
-  let response;
-  try {
-    response = await fetchImpl(endpoint, {
-      method: "POST",
-      headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
-      body: JSON.stringify({
-        contents: [{ role: "user", parts: [
-          { text: "Extract bibliographic metadata visible on this physical book cover. Separate the work title from series, edition, format, marketing text, and publisher marks. Use empty strings or arrays when a field is not visibly supported. Do not return or infer an ISBN, barcode, catalog number, description, or synopsis." },
-          { inlineData: { mimeType, data: content } }
-        ] }],
-        generationConfig: {
-          temperature: 0,
-          responseMimeType: "application/json",
-          responseJsonSchema: schema
-        }
-      })
-    });
-  } catch {
-    return { metadata: null, attempt: providerAttempt("Gemini cover extraction", "unavailable") };
-  }
-  const data = await responseJson(response);
-  const text = data?.candidates?.[0]?.content?.parts?.find(part => typeof part.text === "string")?.text;
-  if (!text) return { metadata: null, attempt: providerAttempt("Gemini cover extraction", response?.ok ? "invalid" : "unavailable") };
-  try {
-    const metadata = validateGeminiMetadata(JSON.parse(text));
-    return { metadata, attempt: providerAttempt("Gemini cover extraction", metadata ? "matched" : "invalid") };
-  } catch {
-    return { metadata: null, attempt: providerAttempt("Gemini cover extraction", "invalid") };
-  }
+  const { value: metadata, attempt } = await attemptProvider("Gemini cover extraction", () => fetchImpl(endpoint, {
+    method: "POST",
+    headers: { "content-type": "application/json", "x-goog-api-key": apiKey },
+    body: JSON.stringify({
+      contents: [{ role: "user", parts: [
+        { text: "Extract bibliographic metadata visible on this physical book cover. Separate the work title from series, edition, format, marketing text, and publisher marks. Use empty strings or arrays when a field is not visibly supported. Do not return or infer an ISBN, barcode, catalog number, description, or synopsis." },
+        { inlineData: { mimeType, data: content } }
+      ] }],
+      generationConfig: {
+        temperature: 0,
+        responseMimeType: "application/json",
+        responseJsonSchema: schema
+      }
+    })
+  }), data => {
+    const parts = data.candidates[0].content.parts;
+    const text = parts.find(part => typeof part.text === "string")?.text;
+    const parsed = providerObject(JSON.parse(text));
+    if (typeof parsed.title !== "string" || typeof parsed.confidence?.title !== "number") {
+      throw new TypeError("Expected structured Gemini title and confidence");
+    }
+    return validateGeminiMetadata(parsed);
+  }, { emptyOutcome: "no_text" });
+  return { metadata, attempt };
 }
