@@ -4,6 +4,25 @@ All notable changes to HomeBox Importer are documented here.
 
 ## Unreleased
 
+### Changed
+
+- **Breaking:** `enrich-rpg-books.mjs --write` now requires either
+  `--apply-report=<file>` or the new `--unreviewed` flag.
+- RPG enrichment no longer assigns high confidence from a game-line name or
+  edition alone; separate tabletop evidence is required, and fiction is never
+  written by inference.
+
+### Fixed
+
+- Rejected unknown, repeated, empty and conflicting enrichment arguments before
+  any HomeBox request, so a mistyped `--apply-report` cannot start an
+  unreviewed write.
+- Limited retries to temporary failures. Every write attempt re-reads the
+  record and skips archived, renamed or otherwise changed records. Permanent
+  book-provider "no match" results are no longer retried.
+- Sent only validated ISBNs from book records to external providers, including
+  ISBN-10 values ending in `X`.
+
 ## [0.5.0] - 2026-09-07
 
 ### Added

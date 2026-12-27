@@ -1,3 +1,6 @@
+import { isValidIsbn, normalizeIsbn } from "./books.js";
+import { isTransientHomeboxError } from "./homebox.js";
+
 const CONFIDENCE = Object.freeze({ low: 1, medium: 2, high: 3 });
 export const RPG_FIELD_NAMES = Object.freeze({ system: "Game System", edition: "Game Edition" });
 
@@ -48,6 +51,12 @@ const editionDefinitions = [
   ["7th Edition", ["7th edition", "seventh edition", "edition 7", "7e"]]
 ];
 
+// Many game-line names are also ordinary book titles, so a name match needs one
+// of these independent tabletop signals before it can be written automatically.
+const TABLETOP_EVIDENCE = /\b(tabletop|role ?playing|ttrpg|rpg|wfrp|rulebook|core rules|players handbook|dungeon masters? guide|monster manual|game ?master)\b/;
+const TITLE_EDITION_SHORTHAND = /\b([1-7]e|3\.5e|d20)\b/;
+const FICTION_TITLE = /\b(novels?|novella|stories)\b/;
+
 const hasPhrase = (text, phrase) => {
   const haystack = ` ${normalize(text)} `;
   const needle = ` ${normalize(phrase)} `;
@@ -81,6 +90,14 @@ function inferFromEvidence(evidence) {
 
 function fieldValue(entity, name) {
   return entity.fields?.find(field => normalize(field.name) === normalize(name))?.textValue?.trim() ?? "";
+}
+
+function isConfirmedBook(entity) {
+  return normalize(fieldValue(entity, "Media Type")) === "book" || /book/i.test(entity.entityType?.name ?? "");
+}
+
+function isBookEntity(entity) {
+  return isConfirmedBook(entity) || Boolean(fieldValue(entity, "ISBN"));
 }
 
 function safeFields(entity) {
@@ -136,11 +153,24 @@ export function inferRpgFields(entity, { path = "", isbnMetadata = null } = {}) 
 
   const system = inferFromEvidence(systemEvidence);
   const edition = inferFromEvidence(editionEvidence);
-  const mediaType = fieldValue(entity, "Media Type");
   const tabletopContext = [path, tags.join(" "), entity.name, entity.description, ...fields.map(field => field.textValue)]
     .some(value => /\b(tabletop|role.?playing|ttrpg|rpg|core rulebook|players? handbook|game master|gamemaster)\b/i.test(value ?? ""));
-  const isBook = normalize(mediaType) === "book" || /book/i.test(entity.entityType?.name ?? "") || Boolean(fieldValue(entity, "ISBN"));
-  const tabletop = isBook && (tabletopContext || Boolean(system.value) || system.ambiguous);
+  const fiction = [entity.name, metadata?.title, metadata?.subtitle].some(value => FICTION_TITLE.test(normalize(value)))
+    || /\bfiction\b/.test(normalize((metadata?.categories ?? []).join(" ")).replace(/\bnon ?fiction\b/g, ""));
+  const corroborated = !fiction && (
+    Object.values(RPG_FIELD_NAMES).some(name => fieldValue(entity, name))
+    || TITLE_EDITION_SHORTHAND.test(normalize(entity.name))
+    || [path, tags.join(" "), entity.name, entity.description, ...fields.map(field => field.textValue),
+      metadata?.title, metadata?.subtitle, metadata?.description, (metadata?.categories ?? []).join(" ")]
+      .some(value => TABLETOP_EVIDENCE.test(normalize(value)))
+  );
+  if (!corroborated) {
+    for (const inference of [system, edition]) {
+      if (inference.confidence === "high") inference.confidence = "medium";
+    }
+  }
+  const namedSystem = Boolean(system.value) || system.ambiguous;
+  const tabletop = isBookEntity(entity) && (tabletopContext || (!fiction && namedSystem));
   return { tabletop, system, edition };
 }
 
@@ -188,22 +218,71 @@ export async function mapConcurrent(items, limit, operation) {
   return results;
 }
 
-export async function retry(operation, { attempts = 3, baseDelayMs = 250, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)) } = {}) {
+export async function retry(operation, { attempts = 3, baseDelayMs = 250, sleep = ms => new Promise(resolve => setTimeout(resolve, ms)), shouldRetry = isTransientHomeboxError } = {}) {
   let lastError;
   for (let attempt = 1; attempt <= attempts; attempt += 1) {
     try { return await operation(); } catch (error) {
       lastError = error;
-      if (attempt === attempts) break;
+      if (attempt === attempts || !shouldRetry(error)) break;
       await sleep(baseDelayMs * (2 ** (attempt - 1)));
     }
   }
   throw lastError;
 }
 
+// Only values that are unmistakably ISBNs may leave the household. The explicit
+// ISBN field wins; serial/model numbers are considered for confirmed books only.
 function isbnFor(entity) {
-  const raw = fieldValue(entity, "ISBN") || entity.serialNumber || entity.modelNumber || "";
-  const digits = String(raw).replace(/[^0-9X]/gi, "");
-  return /^(?:\d{10}|\d{13})$/.test(digits) ? digits : "";
+  const explicit = fieldValue(entity, "ISBN");
+  if (!explicit && !isConfirmedBook(entity)) return "";
+  const candidates = explicit
+    ? [explicit]
+    : [entity.serialNumber, entity.modelNumber].filter(value => /^\s*\d[\d -]*[\dXx]\s*$/.test(value ?? ""));
+  return candidates.map(normalizeIsbn)
+    .find(isbn => isValidIsbn(isbn) && (isbn.length === 10 || /^97[89]/.test(isbn))) ?? "";
+}
+
+// "No match" and invalid identifiers are permanent; only outages are worth more quota.
+function isTransientLookupError(error) {
+  return error?.code === "provider_unavailable" || isTransientHomeboxError(error);
+}
+
+function changedRecordReason(entity, reviewedName) {
+  if (entity.archived) return "archived";
+  if (!isBookEntity(entity)) return "no longer a book";
+  if (typeof reviewedName === "string" && entity.name !== reviewedName) return "renamed";
+  return null;
+}
+
+// Every attempt re-reads the record and rebuilds the PUT from it, so a retry can
+// never replay a stale payload. HomeBox has no conditional write, so an edit made
+// between this read and its PUT can still be lost.
+async function writeProposals({ homebox, id, proposals, ineligibleReason, retryOptions }) {
+  const sent = new Set();
+  return retry(async () => {
+    const current = await homebox.entity(id);
+    const applied = [];
+    const preserved = [];
+    const pending = {};
+    for (const [kind, proposal] of Object.entries(proposals)) {
+      const existing = fieldValue(current, RPG_FIELD_NAMES[kind]);
+      if (!existing) pending[kind] = proposal;
+      // A value we already sent means the PUT landed but its response was lost.
+      else if (sent.has(kind) && existing === proposal.value) applied.push(kind);
+      else preserved.push({ field: RPG_FIELD_NAMES[kind], value: existing });
+    }
+    const kinds = Object.keys(pending);
+    const reason = kinds.length ? ineligibleReason(current, pending) : null;
+    if (kinds.length && !reason) {
+      const merged = mergeRpgFields(current, pending);
+      if (merged.changed) {
+        kinds.forEach(kind => sent.add(kind));
+        await homebox.updateEntity(id, merged.update);
+        applied.push(...kinds);
+      }
+    }
+    return { current, applied, preserved, reason };
+  }, retryOptions);
 }
 
 export async function applyApprovedReport({ homebox, report, concurrency = 4, retryOptions = {}, logger = console }) {
@@ -225,23 +304,23 @@ export async function applyApprovedReport({ homebox, report, concurrency = 4, re
     appliedFieldUpdates: 0,
     updatedEntities: [],
     skippedExistingValues: [],
+    skippedChangedRecords: [],
     errors: []
   };
   await mapConcurrent([...plans.values()], concurrency, async plan => {
     try {
-      const current = await retry(() => homebox.entity(plan.id), retryOptions);
-      const eligibleKinds = Object.keys(plan.proposals).filter(kind => {
-        const existing = fieldValue(current, RPG_FIELD_NAMES[kind]);
-        if (!existing) return true;
-        result.skippedExistingValues.push({ id: plan.id, name: current.name, field: RPG_FIELD_NAMES[kind], value: existing });
-        return false;
+      const { current, applied, preserved, reason } = await writeProposals({
+        homebox,
+        id: plan.id,
+        proposals: plan.proposals,
+        ineligibleReason: entity => changedRecordReason(entity, plan.name),
+        retryOptions
       });
-      const proposals = Object.fromEntries(eligibleKinds.map(kind => [kind, plan.proposals[kind]]));
-      const merged = mergeRpgFields(current, proposals);
-      if (!merged.changed) return;
-      await retry(() => homebox.updateEntity(plan.id, merged.update), retryOptions);
-      result.appliedFieldUpdates += eligibleKinds.length;
-      result.updatedEntities.push({ id: plan.id, name: current.name, fields: eligibleKinds.map(kind => RPG_FIELD_NAMES[kind]) });
+      for (const value of preserved) result.skippedExistingValues.push({ id: plan.id, name: current.name, ...value });
+      if (reason) result.skippedChangedRecords.push({ id: plan.id, name: current.name, reason });
+      if (!applied.length) return;
+      result.appliedFieldUpdates += applied.length;
+      result.updatedEntities.push({ id: plan.id, name: current.name, fields: applied.map(kind => RPG_FIELD_NAMES[kind]) });
     } catch (error) {
       result.errors.push({ id: plan.id, name: plan.name, stage: "update", error: error.message });
       logger.error?.(`Failed to enrich approved record ${plan.id}: ${error.message}`);
@@ -253,6 +332,7 @@ export async function applyApprovedReport({ homebox, report, concurrency = 4, re
     appliedFieldUpdates: result.appliedFieldUpdates,
     updatedEntities: result.updatedEntities.length,
     skippedExistingValues: result.skippedExistingValues.length,
+    skippedChangedRecords: result.skippedChangedRecords.length,
     errors: result.errors.length
   };
   return result;
@@ -267,12 +347,11 @@ export async function enrichRpgBooks({ homebox, lookupIsbn = null, write = false
   const records = await mapConcurrent(summaries.filter(item => !item.archived), concurrency, async summary => {
     try {
       const entity = await retry(() => homebox.entity(summary.id), retryOptions);
+      if (entity.archived) return null;
       let isbnMetadata = null;
       const isbn = isbnFor(entity);
-      const mediaType = fieldValue(entity, "Media Type");
-      const bookLike = normalize(mediaType) === "book" || Boolean(isbn);
-      if (lookupIsbn && bookLike && isbn) {
-        try { isbnMetadata = await retry(() => lookupIsbn(isbn), retryOptions); }
+      if (lookupIsbn && isbn) {
+        try { isbnMetadata = await retry(() => lookupIsbn(isbn), { ...retryOptions, shouldRetry: isTransientLookupError }); }
         catch (error) {
           metadataWarnings.push({
             id: entity.id, name: entity.name, stage: "isbn metadata",
@@ -280,7 +359,8 @@ export async function enrichRpgBooks({ homebox, lookupIsbn = null, write = false
           });
         }
       }
-      return { entity, inference: inferRpgFields(entity, { path: paths.get(entity.id) ?? "", isbnMetadata }) };
+      const path = paths.get(entity.id) ?? "";
+      return { entity, path, isbn, isbnMetadata, inference: inferRpgFields(entity, { path, isbnMetadata }) };
     } catch (error) {
       errors.push({ id: summary.id, name: summary.name, stage: "fetch", error: error.message });
       return null;
@@ -298,13 +378,14 @@ export async function enrichRpgBooks({ homebox, lookupIsbn = null, write = false
     ambiguousRecords: [],
     recordsWithNoMatch: [],
     updatedEntities: [],
+    skippedChangedRecords: [],
     customFieldsMissing: Object.values(RPG_FIELD_NAMES).filter(name => !existingFieldNames.some(existing => normalize(existing) === normalize(name))),
     metadataWarnings,
     errors
   };
 
   for (const record of records.filter(Boolean)) {
-    const { entity, inference } = record;
+    const { entity, path, isbn, isbnMetadata, inference } = record;
     if (!inference.tabletop) continue;
     report.tabletopRecords += 1;
     const proposals = {};
@@ -330,11 +411,26 @@ export async function enrichRpgBooks({ homebox, lookupIsbn = null, write = false
     }
     if (!write || (!proposals.system && !proposals.edition)) continue;
     try {
-      const current = await retry(() => homebox.entity(entity.id), retryOptions);
-      const merged = mergeRpgFields(current, proposals);
-      if (!merged.changed) continue;
-      await retry(() => homebox.updateEntity(entity.id, merged.update), retryOptions);
-      report.updatedEntities.push({ id: entity.id, name: entity.name });
+      const { current, applied, preserved, reason } = await writeProposals({
+        homebox,
+        id: entity.id,
+        proposals,
+        ineligibleReason: (latest, pending) => {
+          const changed = changedRecordReason(latest, entity.name);
+          if (changed) return changed;
+          if (isbnFor(latest) !== isbn) return "identifier changed";
+          // The scanned location path is stale evidence once the record moves.
+          const latestPath = latest.parent?.id === entity.parent?.id ? path : "";
+          const fresh = inferRpgFields(latest, { path: latestPath, isbnMetadata });
+          const stillSupported = fresh.tabletop && Object.entries(pending)
+            .every(([kind, proposal]) => fresh[kind].confidence === "high" && fresh[kind].value === proposal.value);
+          return stillSupported ? null : "classification changed";
+        },
+        retryOptions
+      });
+      for (const value of preserved) report.existingValuesPreserved.push({ id: entity.id, name: current.name, ...value });
+      if (reason) report.skippedChangedRecords.push({ id: entity.id, name: current.name, reason });
+      if (applied.length) report.updatedEntities.push({ id: entity.id, name: current.name });
     } catch (error) {
       errors.push({ id: entity.id, name: entity.name, stage: "update", error: error.message });
       logger.error?.(`Failed to enrich ${entity.assetId || entity.id}: ${error.message}`);
@@ -348,6 +444,7 @@ export async function enrichRpgBooks({ homebox, lookupIsbn = null, write = false
     ambiguousRecords: report.ambiguousRecords.length,
     recordsWithNoMatch: report.recordsWithNoMatch.length,
     updatedEntities: report.updatedEntities.length,
+    skippedChangedRecords: report.skippedChangedRecords.length,
     metadataWarnings: report.metadataWarnings.length,
     errors: report.errors.length
   };
