@@ -104,7 +104,7 @@ docker compose pull homebox-importer
 docker compose up -d homebox-importer
 ```
 
-For repeatable production deployments, replace `latest` with a published version such as `0.4.6` after validating that release.
+For repeatable production deployments, replace `latest` with a published version such as `0.6.0` after validating that release.
 
 ## Published tags
 
