@@ -29,6 +29,9 @@ jobs:
       - name: Run tests
         run: npm test
 
+      - name: Check syntax and line endings
+        run: npm run lint
+
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 

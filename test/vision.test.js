@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { buildCoverQueries, extractOcr, lookupBookCover, scoreCoverCandidate, titleSimilarity } from "../src/vision.js";
+import { titleSimilarity } from "../src/similarity.js";
+import { buildCoverQueries, extractOcr, lookupBookCover, scoreCoverCandidate } from "../src/vision.js";
 
 test("extracts structured OCR words, confidence, and bounding boxes", () => {
   const box = { vertices: [{ x: 1, y: 2 }] };

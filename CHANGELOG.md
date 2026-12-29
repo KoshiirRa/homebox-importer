@@ -4,6 +4,24 @@ All notable changes to HomeBox Importer are documented here.
 
 ## Unreleased
 
+### Changed
+
+- ISBN lookup, cover lookup, Brave Search and RPG enrichment share one set of
+  identifier, title-similarity and Google Books/Open Library mapping helpers.
+  The browser server and the RPG enrichment CLI read provider settings from one
+  shared configuration.
+- Outgoing provider requests identify the importer with its current release
+  version instead of `0.1`.
+- `package.json` declares Node.js 22 or newer, and `npm run lint` checks
+  JavaScript syntax, LF line endings, final newlines and trailing whitespace.
+
+### Fixed
+
+- Title matching folds accents, so cover and web results for `Pokémon` match
+  `Pokemon`.
+- A malformed Google Books or Open Library record is reported as an invalid
+  provider response in every workflow, instead of only in cover lookup.
+
 ## [0.6.0] - 2026-12-27
 
 ### Added

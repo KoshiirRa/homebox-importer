@@ -18,6 +18,7 @@ Install and verify:
 npm ci
 npm run build
 npm test
+npm run lint
 npm audit
 npm audit --omit=dev
 ```

@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { searchBraveBooks, titleSimilarity } from "../src/brave.js";
+import { searchBraveBooks } from "../src/brave.js";
+import { queryCoverage, TITLE_STOP_WORDS } from "../src/similarity.js";
 
 test("finds an ISBN-bearing web result without exposing the Brave key in the URL", async () => {
   let request;
@@ -45,8 +46,9 @@ test("rejects web results that do not actually report the searched ISBN", async 
 
 test("uses distinctive OCR title tokens to reject loosely related books", () => {
   const query = "STAR TREK ADVENTURES THE ROLEPLAYING GAME Species Sourcebook";
-  assert.equal(titleSimilarity(query, "Star Trek Adventures: The Species Sourcebook"), 1);
-  assert.ok(titleSimilarity(query, "Star Trek Adventures: The Sciences Division") < 0.7);
+  const braveTokens = { minLength: 2, stopWords: TITLE_STOP_WORDS };
+  assert.equal(queryCoverage(query, "Star Trek Adventures: The Species Sourcebook", braveTokens), 1);
+  assert.ok(queryCoverage(query, "Star Trek Adventures: The Sciences Division", braveTokens) < 0.7);
 });
 
 test("does not call Brave when no key is configured", async () => {

@@ -1,9 +1,9 @@
 import { searchBraveBooks } from "./brave.js";
+import { assertBookMatch, googleVolumeItems, mapGoogleVolume, mapOpenLibraryBook, mapOpenLibraryDoc } from "./catalog.js";
 import { isbn13Key, isValidIsbn, normalizeIsbn, selectCatalogIsbn } from "./isbn.js";
 import { OperationalError } from "./operational-errors.js";
+import { USER_AGENT } from "./provider-config.js";
 import { attemptProvider, metadataLookupError, providerObject, ProviderUnavailable } from "./provider-lookup.js";
-
-export { isValidIsbn, normalizeIsbn };
 
 function bookDisplayTitle(book) {
   return [book.title, book.subtitle].filter(Boolean).join(": ");
@@ -52,22 +52,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
   googleUrl.searchParams.set("maxResults", "5");
   if (googleBooksApiKey) googleUrl.searchParams.set("key", googleBooksApiKey);
   const google = await attemptProvider("Google Books", () => fetchImpl(googleUrl), data =>
-    (data.items === undefined && data.totalItems === 0 ? [] : data.items).map(item => {
-      const info = item.volumeInfo ?? {};
-      const reportedIsbns = (info.industryIdentifiers ?? []).map(identifier => identifier.identifier);
-      return {
-        provider: "Google Books",
-        providerId: item.id,
-        isbn: selectCatalogIsbn(reportedIsbns, isbn),
-        title: info.title ?? "Untitled book",
-        subtitle: info.subtitle ?? "",
-        authors: info.authors ?? [],
-        publisher: info.publisher ?? "",
-        publishedDate: info.publishedDate ?? "",
-        description: info.description ?? "",
-        coverUrl: info.imageLinks?.thumbnail?.replace(/^http:/, "https:") ?? ""
-      };
-    }));
+    googleVolumeItems(data).map(item => mapGoogleVolume(item, { scannedIsbn: isbn })));
   attempts.push(google.attempt);
   matches.push(...(google.value ?? []));
 
@@ -75,25 +60,10 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
   openLibraryBooksUrl.searchParams.set("bibkeys", `ISBN:${isbn}`);
   openLibraryBooksUrl.searchParams.set("jscmd", "data");
   openLibraryBooksUrl.searchParams.set("format", "json");
-  const openLibraryOptions = { headers: { "User-Agent": "HomeBox-Importer/0.1 (personal inventory application)" } };
+  const openLibraryOptions = { headers: { "User-Agent": USER_AGENT } };
   const exact = await attemptProvider("Open Library", () => fetchImpl(openLibraryBooksUrl, openLibraryOptions), data => {
     if (Object.keys(data).length === 0) return null;
-    const exactBook = providerObject(data[`ISBN:${isbn}`]);
-    return {
-      provider: "Open Library",
-      providerId: exactBook.key ?? isbn,
-      isbn: selectCatalogIsbn([
-        ...(exactBook.identifiers?.isbn_13 ?? []),
-        ...(exactBook.identifiers?.isbn_10 ?? [])
-      ], isbn) || isbn,
-      title: exactBook.title ?? "Untitled book",
-      subtitle: exactBook.subtitle ?? "",
-      authors: (exactBook.authors ?? []).map(author => author.name).filter(Boolean),
-      publisher: exactBook.publishers?.[0]?.name ?? "",
-      publishedDate: exactBook.publish_date ?? "",
-      description: "",
-      coverUrl: exactBook.cover?.medium?.replace(/^http:/, "https:") ?? ""
-    };
+    return mapOpenLibraryBook(providerObject(data[`ISBN:${isbn}`]), { scannedIsbn: isbn });
   });
 
   attempts.push(exact.attempt);
@@ -104,22 +74,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
     openLibraryUrl.searchParams.set("isbn", isbn);
     openLibraryUrl.searchParams.set("fields", "key,title,subtitle,author_name,publisher,first_publish_year,cover_i,edition_key,isbn");
     openLibraryUrl.searchParams.set("limit", "5");
-    const mapWork = (book, edition = null) => ({
-      provider: "Open Library",
-      providerId: edition?.key ?? book.key ?? isbn,
-      isbn: (edition
-        ? selectCatalogIsbn([...(edition.isbn_13 ?? []), ...(edition.isbn_10 ?? [])], isbn)
-        : "") || selectCatalogIsbn(book.isbn ?? [], isbn),
-      title: edition?.title || book.title || "Untitled book",
-      subtitle: edition?.subtitle || book.subtitle || "",
-      authors: book.author_name ?? [],
-      publisher: edition?.publishers?.[0] || book.publisher?.[0] || "",
-      publishedDate: edition?.publish_date || (book.first_publish_year ? String(book.first_publish_year) : ""),
-      description: "",
-      coverUrl: edition?.covers?.[0]
-        ? `https://covers.openlibrary.org/b/id/${edition.covers[0]}-M.jpg`
-        : book.cover_i ? `https://covers.openlibrary.org/b/id/${book.cover_i}-M.jpg` : ""
-    });
+    const mapWork = (book, edition = null) => mapOpenLibraryDoc(book, { scannedIsbn: isbn, edition, fallbackId: isbn });
     const search = await attemptProvider("Open Library", () => fetchImpl(openLibraryUrl, openLibraryOptions),
       data => data.docs.map(book => ({ book, match: mapWork(book) })));
     if (search.value?.length) {
@@ -139,7 +94,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
       headers: {
         authorization: /^Bearer\s/i.test(hardcoverApiToken) ? hardcoverApiToken : `Bearer ${hardcoverApiToken}`,
         "content-type": "application/json",
-        "user-agent": "HomeBox-Importer/0.1 (+https://github.com/KoshiirRa/homebox-importer)"
+        "user-agent": USER_AGENT
       },
       body: JSON.stringify({
         query: `query BookByIsbn($isbn: String!) {
@@ -157,7 +112,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
       })
     }), data => {
       if (data.errors?.length) throw new ProviderUnavailable();
-      return data.data.editions.map(edition => ({
+      return data.data.editions.map(edition => assertBookMatch({
         provider: "Hardcover",
         providerId: String(edition.id),
         isbn: selectCatalogIsbn([edition.isbn_13, edition.isbn_10], isbn),
@@ -178,12 +133,12 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
     const isbnDb = await attemptProvider("ISBNdb", () => fetchImpl(`https://api2.isbndb.com/book/${encodeURIComponent(isbn)}`, {
       headers: {
         Authorization: isbnDbApiKey,
-        "User-Agent": "HomeBox-Importer/0.1 (+https://github.com/KoshiirRa/homebox-importer)"
+        "User-Agent": USER_AGENT
       }
     }), data => {
       const book = providerObject(data.book);
       if (typeof book.title !== "string" || !book.title.trim()) throw new TypeError("Expected an ISBNdb book title");
-      return {
+      return assertBookMatch({
         provider: "ISBNdb",
         providerId: book.isbn13 || book.isbn || isbn,
         isbn: selectCatalogIsbn([book.isbn13, book.isbn], isbn),
@@ -194,7 +149,7 @@ export async function lookupBook(isbnValue, fetchImpl = fetch, { googleBooksApiK
         publishedDate: book.date_published ?? "",
         description: book.synopsys || book.overview || book.excerpt || "",
         coverUrl: book.image ?? ""
-      };
+      });
     }, { notFound: true });
     attempts.push(isbnDb.attempt);
     if (isbnDb.value) matches.push(isbnDb.value);

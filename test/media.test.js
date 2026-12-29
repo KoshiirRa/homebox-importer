@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isValidGtin, lookupMedia, normalizeBarcode } from "../src/media.js";
+import { isValidGtin, normalizeBarcode } from "../src/barcode.js";
+import { lookupMedia } from "../src/media.js";
 
 test("normalizes and validates retail barcodes", () => {
   assert.equal(normalizeBarcode("0 12345-67890 5"), "012345678905");
