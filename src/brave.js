@@ -1,26 +1,11 @@
+import { assertBookMatch } from "./catalog.js";
 import { attemptProvider } from "./provider-lookup.js";
 import { isValidIsbn, normalizeIsbn } from "./isbn.js";
+import { queryCoverage, TITLE_STOP_WORDS } from "./similarity.js";
 
 const SEARCH_URL = "https://api.search.brave.com/res/v1/web/search";
-const STOP_WORDS = new Set(["a", "an", "and", "book", "edition", "for", "game", "of", "roleplaying", "the"]);
-
-function words(value) {
-  return new Set(String(value ?? "")
-    .toLocaleLowerCase()
-    .normalize("NFKD")
-    .replace(/[^a-z0-9]+/g, " ")
-    .split(/\s+/)
-    .filter(word => word.length >= 2 && !STOP_WORDS.has(word)));
-}
-
-export function titleSimilarity(query, title) {
-  const expected = words(query);
-  if (!expected.size) return 0;
-  const candidate = words(title);
-  let overlap = 0;
-  for (const word of expected) if (candidate.has(word)) overlap += 1;
-  return overlap / expected.size;
-}
+// Web titles must cover the OCR query; two-letter words count, generic title words do not.
+const TITLE_TOKENS = { minLength: 2, stopWords: TITLE_STOP_WORDS };
 
 function containsIsbn(value, isbn) {
   const digits = String(value ?? "").replace(/[^0-9X]/gi, "").toUpperCase();
@@ -36,7 +21,7 @@ function cleanTitle(value, isbn) {
 
 function braveMatch(result, isbn) {
   const evidence = [result.title, result.description, result.url].some(value => containsIsbn(value, isbn));
-  return {
+  return assertBookMatch({
     provider: "Brave Search",
     providerId: result.url,
     isbn: evidence ? isbn : "",
@@ -48,7 +33,7 @@ function braveMatch(result, isbn) {
     description: result.description ?? "",
     coverUrl: result.thumbnail?.original ?? result.thumbnail?.src ?? "",
     sourceUrl: result.url ?? ""
-  };
+  });
 }
 
 async function request(fetchImpl, apiKey, query, map, attempts) {
@@ -77,6 +62,6 @@ export async function searchBraveBooks({ isbn: isbnValue = "", text = "" }, fetc
   const query = String(text ?? "").replace(/\s+/g, " ").trim().slice(0, 300);
   if (!query) return [];
   return request(fetchImpl, apiKey, `"${query}"`, results => results
-    .filter(result => titleSimilarity(query, result.title) >= 0.7)
+    .filter(result => queryCoverage(query, result.title, TITLE_TOKENS) >= 0.7)
     .map(result => braveMatch(result, isbn)), attempts);
 }

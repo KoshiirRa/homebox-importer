@@ -1,7 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { isValidIsbn, lookupBook, normalizeIsbn } from "../src/books.js";
-import { isbn13Key } from "../src/isbn.js";
+import { lookupBook } from "../src/books.js";
+import { isbn13Key, isValidIsbn, normalizeIsbn } from "../src/isbn.js";
 
 test("normalizes and validates ISBN values", () => {
   assert.equal(normalizeIsbn("978-0-306-40615-7"), "9780306406157");

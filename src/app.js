@@ -1,16 +1,18 @@
 import express from "express";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { parseLookupIdentifier } from "./barcode.js";
-import { lookupBook, normalizeIsbn } from "./books.js";
-import { validatedIsbn } from "./isbn.js";
-import { lookupMedia, normalizeBarcode } from "./media.js";
+import { normalizeBarcode, parseLookupIdentifier } from "./barcode.js";
+import { lookupBook } from "./books.js";
+import { normalizeIsbn, validatedIsbn } from "./isbn.js";
+import { lookupMedia } from "./media.js";
 import { HomeboxClient } from "./homebox.js";
 import { assertUuid, validateBookImport, validateItemImport } from "./import-validation.js";
 import { lookupBookCover } from "./vision.js";
 import { correlationId, OperationalError, safeError } from "./operational-errors.js";
+import { providerConfig } from "./provider-config.js";
 
-function emitSuccess(logger, event) {
+// Writes one structured log line for every terminal lookup or import event.
+function emitEvent(logger, event) {
   logger.info(JSON.stringify({ timestamp: new Date().toISOString(), ...event }));
 }
 
@@ -67,7 +69,7 @@ async function runImport({ response, next, logger, workflow, identifier, provide
   response.set("x-correlation-id", id);
   try {
     const entity = await operation();
-    emitSuccess(logger, {
+    emitEvent(logger, {
       event: "import.succeeded", workflow, ...(identifier() ? { identifier: identifier() } : {}),
       provider: safeLogString(provider()), provenance: safeLogString(provenance()), ...details(), destinationId: entity.destinationId,
       entityId: entity.id, assetId: entity.assetId || "", quantity: Number(entity.quantity ?? 1),
@@ -78,7 +80,7 @@ async function runImport({ response, next, logger, workflow, identifier, provide
     if (caught instanceof OperationalError && caught.code === "import_incomplete" && caught.details?.entityId) {
       const entity = caught.details.entity ?? { id: caught.details.entityId, assetId: caught.details.assetId || "" };
       const destId = destinationId();
-      emitSuccess(logger, {
+      emitEvent(logger, {
         event: "import.partial",
         workflow,
         ...(identifier() ? { identifier: identifier() } : {}),
@@ -107,7 +109,7 @@ async function runImport({ response, next, logger, workflow, identifier, provide
     const error = caught instanceof OperationalError ? caught : new OperationalError(
       "homebox_failure", `HomeBox could not create the ${workflow === "book" ? "book" : "item"}`, { status: 502, cause: caught }
     );
-    emitSuccess(logger, importFailureSummary({ workflow, identifier: identifier(), provider: provider(), provenance: provenance(), details: details(), error, startedAt, correlationId: id }));
+    emitEvent(logger, importFailureSummary({ workflow, identifier: identifier(), provider: provider(), provenance: provenance(), details: details(), error, startedAt, correlationId: id }));
     error.correlationId = id;
     next(error);
   }
@@ -119,11 +121,11 @@ async function runLookup({ request, response, next, logger, workflow, identifier
   response.set("x-correlation-id", id);
   try {
     const result = await operation();
-    emitSuccess(logger, lookupSummary({ workflow, identifier: identifier(), result, startedAt, correlationId: id }));
+    emitEvent(logger, lookupSummary({ workflow, identifier: identifier(), result, startedAt, correlationId: id }));
     response.json(result);
   } catch (caught) {
     const error = caught instanceof OperationalError ? caught : safeError(caught);
-    emitSuccess(logger, failureSummary({ workflow, identifier: identifier(), error, startedAt, correlationId: id }));
+    emitEvent(logger, failureSummary({ workflow, identifier: identifier(), error, startedAt, correlationId: id }));
     error.correlationId = id;
     error.unexpected = !(caught instanceof OperationalError);
     next(error);
@@ -256,28 +258,12 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
 }
 
 export function createConfiguredApp(env = process.env) {
-  const homebox = new HomeboxClient({
-    baseUrl: env.HOMEBOX_URL ?? "http://homebox:7745",
-    apiKey: env.HOMEBOX_API_KEY
-  });
-  const bookLookup = isbn => lookupBook(isbn, fetch, {
-    googleBooksApiKey: env.GOOGLE_BOOKS_API_KEY,
-    hardcoverApiToken: env.HARDCOVER_API_TOKEN,
-    isbnDbApiKey: env.ISBNDB_API_KEY,
-    braveSearchApiKey: env.BRAVE_SEARCH_API_KEY
-  });
-  const mediaLookup = barcode => lookupMedia(barcode, fetch, {
-    discogsToken: env.DISCOGS_TOKEN,
-    upcItemDbApiKey: env.UPCITEMDB_API_KEY
-  });
-  const coverLookup = env.GOOGLE_CLOUD_VISION_API_KEY || env.GEMINI_API_KEY
-    ? (image, barcode) => lookupBookCover(image, barcode, fetch, {
-      apiKey: env.GOOGLE_CLOUD_VISION_API_KEY,
-      googleBooksApiKey: env.GOOGLE_BOOKS_API_KEY,
-      braveSearchApiKey: env.BRAVE_SEARCH_API_KEY,
-      geminiApiKey: env.GEMINI_API_KEY,
-      geminiModel: env.GEMINI_MODEL
-    })
+  const config = providerConfig(env);
+  const homebox = new HomeboxClient(config.homebox);
+  const bookLookup = isbn => lookupBook(isbn, fetch, config.books);
+  const mediaLookup = barcode => lookupMedia(barcode, fetch, config.media);
+  const coverLookup = config.cover
+    ? (image, barcode) => lookupBookCover(image, barcode, fetch, config.cover)
     : null;
   return createApp({ homebox, bookLookup, mediaLookup, coverLookup });
 }

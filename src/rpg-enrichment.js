@@ -1,4 +1,4 @@
-import { isValidIsbn, normalizeIsbn } from "./books.js";
+import { validatedIsbn } from "./isbn.js";
 import { isTransientHomeboxError } from "./homebox.js";
 
 const CONFIDENCE = Object.freeze({ low: 1, medium: 2, high: 3 });
@@ -238,8 +238,7 @@ function isbnFor(entity) {
   const candidates = explicit
     ? [explicit]
     : [entity.serialNumber, entity.modelNumber].filter(value => /^\s*\d[\d -]*[\dXx]\s*$/.test(value ?? ""));
-  return candidates.map(normalizeIsbn)
-    .find(isbn => isValidIsbn(isbn) && (isbn.length === 10 || /^97[89]/.test(isbn))) ?? "";
+  return candidates.map(validatedIsbn).find(Boolean) ?? "";
 }
 
 // "No match" and invalid identifiers are permanent; only outages are worth more quota.

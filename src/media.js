@@ -1,8 +1,7 @@
-import { expandUpcE, isValidGtin, normalizeBarcode, parseRetailBarcode } from "./barcode.js";
+import { parseRetailBarcode } from "./barcode.js";
 import { OperationalError } from "./operational-errors.js";
+import { USER_AGENT } from "./provider-config.js";
 import { attemptProvider, metadataLookupError } from "./provider-lookup.js";
-
-export { expandUpcE, isValidGtin, normalizeBarcode, parseRetailBarcode };
 
 // Whole segments of a provider category path, so "DVD & Blu-ray Players" is not a DVD.
 const CATEGORY_TYPES = [
@@ -45,7 +44,7 @@ export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToke
     const discogs = await attemptProvider("Discogs", () => fetchImpl(discogsUrl, {
       headers: {
         Authorization: `Discogs token=${discogsToken.replace(/^Discogs\s+token=/i, "")}`,
-        "User-Agent": "HomeBoxImporter/0.1 +https://github.com/KoshiirRa/homebox-importer"
+        "User-Agent": USER_AGENT
       }
     }), data => data.results.map(release => {
       const [creditedArtist, ...titleParts] = String(release.title ?? "").split(" - ");
@@ -73,7 +72,7 @@ export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToke
   musicBrainzUrl.searchParams.set("fmt", "json");
   musicBrainzUrl.searchParams.set("limit", "5");
   const musicBrainz = await attemptProvider("MusicBrainz", () => fetchImpl(musicBrainzUrl, {
-    headers: { "User-Agent": "HomeBox-Importer/0.1 (+https://github.com/KoshiirRa/homebox-importer)" }
+    headers: { "User-Agent": USER_AGENT }
   }), data => (data.releases === undefined && data.count === 0 ? [] : data.releases).map(release => ({
     provider: "MusicBrainz",
     providerId: release.id,
@@ -95,7 +94,7 @@ export async function lookupMedia(barcodeValue, fetchImpl = fetch, { discogsToke
     ? "https://api.upcitemdb.com/prod/v1/lookup"
     : "https://api.upcitemdb.com/prod/trial/lookup");
   upcUrl.searchParams.set("upc", barcode);
-  const headers = { "User-Agent": "HomeBox-Importer/0.1 (+https://github.com/KoshiirRa/homebox-importer)" };
+  const headers = { "User-Agent": USER_AGENT };
   if (upcItemDbApiKey) {
     headers.user_key = upcItemDbApiKey;
     headers.key_type = "3scale";

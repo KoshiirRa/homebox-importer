@@ -3,6 +3,7 @@ import { readFile } from "node:fs/promises";
 import { parseArgs } from "node:util";
 import { lookupBook } from "../src/books.js";
 import { HomeboxClient } from "../src/homebox.js";
+import { providerConfig } from "../src/provider-config.js";
 import { applyApprovedReport, enrichRpgBooks } from "../src/rpg-enrichment.js";
 
 const USAGE = `Usage:
@@ -52,17 +53,10 @@ try {
 }
 const { write, applyReportPath } = options;
 
-const homebox = new HomeboxClient({
-  baseUrl: process.env.HOMEBOX_URL ?? "http://homebox:7745",
-  apiKey: process.env.HOMEBOX_API_KEY
-});
+const config = providerConfig(process.env);
+const homebox = new HomeboxClient(config.homebox);
 const concurrency = Math.max(1, Math.min(10, Number.parseInt(process.env.RPG_ENRICH_CONCURRENCY ?? "4", 10) || 4));
-const lookupIsbn = isbn => lookupBook(isbn, fetch, {
-  googleBooksApiKey: process.env.GOOGLE_BOOKS_API_KEY,
-  hardcoverApiToken: process.env.HARDCOVER_API_TOKEN,
-  isbnDbApiKey: process.env.ISBNDB_API_KEY,
-  braveSearchApiKey: process.env.BRAVE_SEARCH_API_KEY
-});
+const lookupIsbn = isbn => lookupBook(isbn, fetch, config.books);
 
 const report = applyReportPath
   ? await applyApprovedReport({ homebox, report: JSON.parse(await readFile(applyReportPath, "utf8")), concurrency })
