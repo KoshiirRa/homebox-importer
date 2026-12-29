@@ -6,6 +6,7 @@ header { padding: 1.25rem 0 1.75rem; }
 .eyebrow { color: #9fd3b6; font-weight: 700; letter-spacing: .12em; text-transform: uppercase; font-size: .75rem; }
 h1 { margin: .25rem 0 .5rem; font-family: Georgia, serif; font-size: clamp(2.25rem, 8vw, 4.5rem); line-height: .98; font-weight: 500; }
 #status { color: #b9c9bf; }
+.visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; }
 .panel, .book-card { background: rgba(27, 39, 33, .92); border: 1px solid #3d5549; border-radius: 18px; box-shadow: 0 18px 50px rgba(0,0,0,.22); }
 .panel { padding: 1.25rem; }
 label { display: block; color: #c9d8cf; font-weight: 700; margin: 0 0 .5rem; }
@@ -16,7 +17,7 @@ select, input { width: 100%; border: 1px solid #52695d; background: #111a15; col
 button { border: 0; padding: .65rem 1rem; cursor: pointer; background: #dfb75a; color: #1b1b13; font-weight: 800; }
 button:hover { filter: brightness(1.08); }
 .secondary { background: #30483c; color: #e9f1ec; border: 1px solid #52695d; }
-.scanner-actions { display: flex; gap: .65rem; margin-top: .75rem; }
+.scanner-actions { display: flex; flex-wrap: wrap; gap: .65rem; margin-top: .75rem; }
 video { width: 100%; max-height: 380px; margin-top: 1rem; border-radius: 12px; background: #000; }
 #message { min-height: 1.5rem; color: #c8d4cc; }
 #message[data-kind="error"] { color: #ff9c91; }
@@ -35,6 +36,9 @@ video { width: 100%; max-height: 380px; margin-top: 1rem; border-radius: 12px; b
 .cover-text summary { cursor: pointer; font-weight: 700; }
 .cover-text pre { max-height: 12rem; overflow: auto; margin: .75rem 0 0; white-space: pre-wrap; color: #c9d8cf; font: .85rem/1.4 ui-monospace, monospace; }
 @keyframes cover-spin { to { transform: rotate(360deg); } }
+@media (prefers-reduced-motion: reduce) {
+  .cover-fallback[aria-busy="true"] .cover-status::before { animation: none; }
+}
 .box-view h2 { margin: .2rem 0; font-size: 1.8rem; }
 .box-contents { list-style: none; margin: 1rem 0; padding: 0; border-top: 1px solid #3d5549; }
 .box-contents li { display: flex; justify-content: space-between; gap: 1rem; padding: .65rem 0; border-bottom: 1px solid #3d5549; }
@@ -45,6 +49,7 @@ video { width: 100%; max-height: 380px; margin-top: 1rem; border-radius: 12px; b
 .book-card h3 { margin: 0 0 .4rem; }
 .book-card p { color: #b9c9bf; margin: .35rem 0; }
 .book-card button { margin-top: .75rem; }
+.book-card .field-error { color: #ff9c91; }
 .book-card .metadata-source { color: #9fd3b6; font-size: .82rem; }
 .match-actions { display: flex; flex-wrap: wrap; gap: .6rem; }
 .match-actions button { flex: 1 1 12rem; }
@@ -69,7 +74,7 @@ a { color: #b8e2ca; }
 .inventory-label span { font-size: 7pt; }
 .inventory-label code { font-size: 8pt; font-weight: 700; }
 .inventory-label small { font-size: 6pt; }
-.preset-5160 { grid-template-columns: repeat(3, 2.625in); column-gap: .0625in; row-gap: 0; }
+.preset-5160 { grid-template-columns: repeat(3, 2.625in); column-gap: .125in; row-gap: 0; }
 .preset-dk2205 { grid-template-columns: 62mm; gap: 2mm; }
 .preset-dk2205 .inventory-label { width: 62mm; height: 50mm; padding: 2mm; }
 .preset-dk2205 .inventory-label img { width: 30mm; height: 30mm; }
@@ -77,21 +82,28 @@ a { color: #b8e2ca; }
 .preset-dk2205 .inventory-label span { font-size: 7pt; }
 .preset-dk2205 .inventory-label code { font-size: 8pt; }
 .preset-5160 .inventory-label { width: 2.625in; height: 1in; }
-.preset-5163 { grid-template-columns: repeat(2, 4in); gap: 0; }
+.preset-5163 { grid-template-columns: repeat(2, 4in); column-gap: .1875in; row-gap: 0; }
 .preset-5163 .inventory-label, .preset-4x2 .inventory-label { width: 4in; height: 2in; }
 .preset-5163 .inventory-label img, .preset-4x2 .inventory-label img { width: 1.5in; height: 1.5in; }
 .preset-5163 .inventory-label strong, .preset-4x2 .inventory-label strong { font-size: 16pt; }
 .preset-4x2 { grid-template-columns: 4in; gap: 0; }
 @media (max-width: 520px) { .book-card { grid-template-columns: 70px 1fr; } .book-card img, .cover-placeholder { width: 70px; min-height: 100px; } }
 @media print {
-  @page { size: letter; margin: .5in .25in; }
+  @page avery-5160 { size: letter; margin: .5in .1875in; }
+  @page avery-5163 { size: letter; margin: .5in .15625in; }
+  @page thermal-4x2 { size: 4in 2in; margin: 0; }
   @page brother-dk2205 { size: 62mm 50mm; margin: 0; }
   :root { color-scheme: light; }
-  body { background: #fff; }
+  body { background: #fff; min-height: 0; }
   .labels-page main { width: auto; margin: 0; padding: 0; }
   .screen-only { display: none !important; }
   .label-grid { margin: 0; }
   .inventory-label { break-inside: avoid; border-color: transparent; }
-  .preset-dk2205 { display: block; }
-  .preset-dk2205 .inventory-label { page: brother-dk2205; break-after: page; margin: 0; }
+  .preset-5160 { page: avery-5160; }
+  .preset-5163 { page: avery-5163; }
+  .preset-4x2 { page: thermal-4x2; }
+  .preset-dk2205 { page: brother-dk2205; }
+  .preset-4x2, .preset-dk2205 { display: block; }
+  .preset-4x2 .inventory-label + .inventory-label,
+  .preset-dk2205 .inventory-label + .inventory-label { break-before: page; }
 }

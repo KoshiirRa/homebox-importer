@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { createApp } from "../src/app.js";
 import { initClient } from "../src/client-app.js";
+import { initLabels } from "../src/labels-client.js";
+import { labelBaseUrl, labelDestinationUrl, renderBrotherText } from "../src/label-print.js";
 import { HomeboxClient } from "../src/homebox.js";
 import { OperationalError } from "../src/operational-errors.js";
 import { buildManualDraftItem, createClientState, createRequestCoordinator, destinationFromQr } from "../src/client-state.js";
@@ -26,6 +28,7 @@ class FakeElement {
     this.children = [];
     this.dataset = {};
     this.attributes = new Map();
+    this.style = {};
     this.listeners = new Map();
     this.hidden = false;
     this.disabled = false;
@@ -102,6 +105,8 @@ class FakeElement {
 
   scrollIntoView() {}
 
+  async decode() {}
+
   setAttribute(name, value) {
     this.attributes.set(name, String(value));
   }
@@ -123,10 +128,19 @@ class FakeElement {
   }
 }
 
+function findElementById(node, id) {
+  if (node.id === id) return node;
+  for (const child of node.children) {
+    const found = findElementById(child, id);
+    if (found) return found;
+  }
+}
+
 function matchesSelector(node, selector) {
   if (selector === "button[data-import-action]") {
     return node.tagName === "BUTTON" && node.dataset.importAction !== undefined;
   }
+  if (selector === 'input[type="checkbox"]') return node.tagName === "INPUT" && node.type === "checkbox";
   if (selector === "button") return node.tagName === "BUTTON";
   if (selector === "label") return node.tagName === "LABEL";
   if (selector === "article") return node.tagName === "ARTICLE";
@@ -138,9 +152,11 @@ function matchesSelector(node, selector) {
   return false;
 }
 
-function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, createScanner = null, prepareCoverImage = async () => "data:image/jpeg;base64,aA==" } = {}) {
+function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, createScanner = null, prepareCoverImage = async () => "data:image/jpeg;base64,aA==", online = true } = {}) {
   const byId = new Map([
     ["status", new FakeElement("p", "status")],
+    ["retry-connection", new FakeElement("button", "retry-connection")],
+    ["box-status", new FakeElement("p", "box-status")],
     ["location", new FakeElement("select", "location")],
     ["isbn", new FakeElement("input", "isbn")],
     ["lookup", new FakeElement("button", "lookup")],
@@ -159,6 +175,9 @@ function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, creat
     ["cover-text", new FakeElement("details", "cover-text")],
     ["cover-text-value", new FakeElement("pre", "cover-text-value")]
   ]);
+  byId.get("location").append(new FakeElement("option"));
+  byId.get("location").disabled = true;
+  byId.get("retry-connection").hidden = true;
   byId.get("box-view").hidden = true;
   byId.get("cover-fallback").hidden = true;
   byId.get("cover-text").hidden = true;
@@ -169,7 +188,11 @@ function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, creat
   };
 
   let currentUrl = new URL(url);
+  const events = new FakeElement("window");
   const win = {
+    navigator: { onLine: online },
+    addEventListener: events.addEventListener.bind(events),
+    dispatch: events.dispatch.bind(events),
     get location() {
       return {
         get href() { return currentUrl.toString(); },
@@ -294,6 +317,7 @@ test("box panel, dropdown, URL, late fetches, and post-import refresh stay synch
   boxBFetch1.resolve(jsonResponse({ box: { id: BOX_B, name: "Box B", assetId: "BOX-B" }, items: [] }));
   await flushMicrotasks();
   assert.equal(byId.get("box-view").querySelectorAll("h2")[0].textContent, "Box B");
+  assert.equal(byId.get("box-status").textContent, "Box B contains 0 direct items.");
 
   boxAFetch1.resolve(jsonResponse({ box: { id: BOX_A, name: "Box A", assetId: "BOX-A" }, items: [{ id: "old", name: "Old Item", quantity: 1 }] }));
   await flushMicrotasks();
@@ -308,9 +332,13 @@ test("box panel, dropdown, URL, late fetches, and post-import refresh stay synch
   // Lookup and import a book -> posts to Box B and refreshes Box B contents.
   byId.get("isbn").value = "9780306406157";
   await app.lookup();
-  byId.get("results").querySelectorAll("button[data-import-action]")[0].click();
+  const addButton = byId.get("results").querySelectorAll("button[data-import-action]")[0];
+  assert.equal(addButton.attributes.get("aria-label"), "Add to selected box: Imported Book");
+  byId.get("isbn").focused = false;
+  addButton.click();
   await flushMicrotasks();
 
+  assert.equal(byId.get("isbn").focused, true);
   assert.equal(importRequests.length, 1);
   assert.equal(importRequests[0].parentId, BOX_B);
   assert.equal(boxBLoadCount, 2);
@@ -732,14 +760,20 @@ test("an empty title or invalid quantity on a provider match writes nothing", as
 
   flow.fill("Quantity", "1.5");
   addButton.click();
-  assert.match(flow.message.textContent, /whole number/);
-  assert.equal(flow.control("Quantity").focused, true);
+  const quantity = flow.control("Quantity");
+  assert.equal(quantity.attributes.get("aria-invalid"), "true");
+  assert.match(findElementById(flow.results, quantity.attributes.get("aria-describedby")).textContent, /whole number/);
+  assert.equal(quantity.focused, true);
 
   flow.fill("Quantity", "1");
   flow.fill("Title", "  ");
   addButton.click();
-  assert.match(flow.message.textContent, /Enter a title/);
-  assert.equal(flow.control("Title").focused, true);
+  const title = flow.control("Title");
+  assert.equal(quantity.attributes.has("aria-invalid"), false);
+  assert.equal(quantity.attributes.has("aria-describedby"), false);
+  assert.equal(title.attributes.get("aria-invalid"), "true");
+  assert.match(findElementById(flow.results, title.attributes.get("aria-describedby")).textContent, /Enter a title/);
+  assert.equal(title.focused, true);
   assert.deepEqual(flow.writes, []);
 });
 
@@ -877,4 +911,182 @@ test("sets referrerPolicy=no-referrer on cover images and updates cover privacy 
   const itemImage = byId.get("results").querySelectorAll("img")[0];
   assert.equal(itemImage.referrerPolicy, "no-referrer");
   assert.equal(itemImage.src, "https://media.example.test/thumb.jpg");
+});
+
+test("startup retry handles either failed endpoint and preserves the current draft and destination", async () => {
+  for (const failedEndpoint of ["/api/health", "/api/locations"]) {
+    let fail = true;
+    const requests = [];
+    const { app, byId } = createFakeEnvironment({
+      url: `https://importer.test/?destination=${BOX_B}`,
+      fetchImpl: async url => {
+        requests.push(url);
+        if (fail && url === failedEndpoint) throw new Error("Network unavailable");
+        if (url === "/api/health") return jsonResponse({ homebox: { version: "0.26.2" } });
+        if (url === "/api/locations") return jsonResponse([
+          { id: BOX_B, name: "Aye", path: "Basement → Aye" },
+          { id: "garage", name: "Garage" },
+          { id: BOX_A, name: "Zulu", path: "Attic → Zulu" }
+        ]);
+        return jsonResponse({ box: { id: BOX_B, name: "Aye" }, items: [] });
+      }
+    });
+
+    await app.ready;
+    const retry = byId.get("retry-connection");
+    assert.equal(retry.hidden, false);
+    app.startIdentifierlessBook();
+    const draft = byId.get("results").querySelectorAll("input")[0];
+    draft.value = "Draft title";
+    draft.dispatch("input");
+    byId.get("isbn").value = "9780306406157";
+
+    fail = false;
+    retry.click();
+    await flushMicrotasks();
+    assert.equal(retry.hidden, true);
+    assert.equal(byId.get("status").textContent, "Connected to HomeBox 0.26.2");
+    assert.equal(byId.get("isbn").value, "9780306406157");
+    assert.equal(byId.get("results").querySelectorAll("input")[0], draft);
+    assert.equal(draft.value, "Draft title");
+    assert.deepEqual(byId.get("location").options.slice(1).map(option => option.textContent),
+      ["Attic → Zulu", "Basement → Aye", "Garage"]);
+    assert.equal(byId.get("location").value, BOX_B);
+    assert.equal(requests.filter(url => url === failedEndpoint).length, 2);
+    assert.equal(requests.filter(url => url === `/api/boxes/${BOX_B}`).length, 1);
+  }
+});
+
+test("reconnects automatically when the browser comes online", async () => {
+  const requests = [];
+  const { app, byId, win } = createFakeEnvironment({
+    online: false,
+    fetchImpl: async url => {
+      requests.push(url);
+      return jsonResponse(url === "/api/health" ? { homebox: { version: "0.26.2" } } : []);
+    }
+  });
+
+  await app.ready;
+  assert.match(byId.get("status").textContent, /offline/);
+  assert.equal(byId.get("retry-connection").hidden, false);
+  assert.deepEqual(requests, []);
+  win.navigator.onLine = true;
+  win.dispatch("online");
+  await flushMicrotasks();
+  assert.deepEqual(requests, ["/api/health", "/api/locations"]);
+  assert.equal(byId.get("retry-connection").hidden, true);
+
+  win.navigator.onLine = false;
+  win.dispatch("offline");
+  assert.match(byId.get("status").textContent, /offline/);
+  assert.equal(byId.get("retry-connection").hidden, false);
+});
+
+test("label URL keeps the configured path and rejects credentials and unsafe schemes", () => {
+  const base = labelBaseUrl(" https://example.test/inventory/app/?lang=en&destination=old ");
+  assert.equal(labelDestinationUrl(base, "box & shelf"),
+    "https://example.test/inventory/app/?lang=en&destination=box+%26+shelf");
+  assert.equal(base.searchParams.get("destination"), "old");
+  for (const invalid of ["/inventory/", "ftp://example.test", "javascript:alert(1)",
+    "https://user@example.test", "https://:password@example.test"]) {
+    assert.throws(() => labelBaseUrl(invalid));
+  }
+});
+
+test("Brother PDF text rendering passes accented and non-Latin label text through to the browser font", () => {
+  const rendered = [];
+  const canvas = {
+    getContext: () => ({
+      scale() {},
+      measureText: () => ({ width: 10 }),
+      fillText: text => rendered.push(text)
+    })
+  };
+  renderBrotherText(canvas, {
+    name: "Café", path: "倉庫 → Café", asset: "É-12", instruction: "Scan to select this box"
+  });
+  assert.deepEqual(rendered, ["Café", "倉庫 → Café", "É-12", "Scan to select this box"]);
+});
+
+test("label inputs invalidate the preview, including while QR generation is in flight", async () => {
+  const ids = ["label-locations", "label-search", "label-base-url", "label-preset", "select-all",
+    "preset-help", "generate-labels", "print-labels", "label-message", "label-preview"];
+  const byId = new Map(ids.map(id => [id, new FakeElement("div", id)]));
+  const preset = byId.get("label-preset");
+  const baseUrl = byId.get("label-base-url");
+  const preview = byId.get("label-preview");
+  const generate = byId.get("generate-labels");
+  const print = byId.get("print-labels");
+  const selectAll = byId.get("select-all");
+  const requests = [];
+  let nextQr;
+  let printed = 0;
+  preset.value = "4x2";
+  await initLabels({
+    document: {
+      querySelector: selector => byId.get(selector.slice(1)),
+      createElement: tag => new FakeElement(tag)
+    },
+    window: {
+      location: { href: "https://example.test/inventory/labels.html" },
+      localStorage: { getItem: () => null },
+      print: () => { printed += 1; }
+    },
+    fetch: async () => jsonResponse([{ id: BOX_A, name: "Café", path: "Shelf → Café", isLocation: true }]),
+    makeQr: url => {
+      requests.push(url);
+      return nextQr ?? Promise.resolve("data:image/png;base64,AA==");
+    }
+  });
+  assert.equal(baseUrl.value, "https://example.test/inventory/");
+  selectAll.click();
+  generate.click();
+  await flushMicrotasks();
+  assert.equal(preview.children.length, 1);
+  assert.equal(print.hidden, false);
+  print.click();
+  assert.equal(printed, 1);
+  assert.equal(requests[0], `https://example.test/inventory/?destination=${BOX_A}`);
+
+  preset.value = "dk2205";
+  preset.dispatch("change");
+  assert.equal(preview.children.length, 0);
+  assert.equal(print.hidden, true);
+  print.click();
+  assert.equal(printed, 1);
+
+  generate.click();
+  await flushMicrotasks();
+  const checkbox = byId.get("label-locations").querySelectorAll("input")[0];
+  checkbox.checked = false;
+  checkbox.dispatch("change");
+  assert.equal(preview.children.length, 0);
+  assert.equal(print.hidden, true);
+
+  selectAll.click();
+  generate.click();
+  await flushMicrotasks();
+  selectAll.click();
+  assert.equal(preview.children.length, 0);
+  assert.equal(print.hidden, true);
+
+  selectAll.click();
+  const pending = deferred();
+  nextQr = pending.promise;
+  generate.click();
+  baseUrl.value = "https://example.test/other/";
+  baseUrl.dispatch("input");
+  pending.resolve("data:image/png;base64,AA==");
+  await flushMicrotasks();
+  assert.equal(preview.children.length, 0);
+  assert.equal(print.hidden, true);
+  assert.equal(generate.disabled, false);
+
+  nextQr = undefined;
+  generate.click();
+  await flushMicrotasks();
+  assert.equal(preview.children.length, 1);
+  assert.equal(print.hidden, false);
+  assert.equal(requests.at(-1), `https://example.test/other/?destination=${BOX_A}`);
 });
