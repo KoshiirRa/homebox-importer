@@ -9,7 +9,40 @@ import { HomeboxClient } from "./homebox.js";
 import { assertUuid, validateBookImport, validateItemImport } from "./import-validation.js";
 import { lookupBookCover } from "./vision.js";
 import { correlationId, OperationalError, safeError } from "./operational-errors.js";
-import { providerConfig } from "./provider-config.js";
+import { activeCoverServices, providerConfig } from "./provider-config.js";
+import {
+  createRateLimiter,
+  DEFAULT_COVER_RATE_LIMIT_MAX,
+  DEFAULT_LOOKUP_RATE_LIMIT_MAX,
+  DEFAULT_RATE_LIMIT_WINDOW_MS,
+  rateLimitConfig
+} from "./rate-limit.js";
+
+export const CONTENT_SECURITY_POLICY = [
+  "default-src 'self'",
+  "script-src 'self'",
+  "style-src 'self'",
+  "img-src 'self' data: https:",
+  "media-src 'self' blob:",
+  "connect-src 'self'",
+  "object-src 'none'",
+  "base-uri 'self'",
+  "form-action 'self'",
+  "frame-ancestors 'none'"
+].join("; ");
+
+function normalizeCoverServices(coverLookup, coverServices) {
+  if (!coverLookup) {
+    return { imageProcessors: [], catalogProviders: [] };
+  }
+  if (!coverServices) {
+    return { imageProcessors: [], catalogProviders: ["Google Books", "Open Library"] };
+  }
+  return {
+    imageProcessors: Array.isArray(coverServices.imageProcessors) ? [...coverServices.imageProcessors] : [],
+    catalogProviders: Array.isArray(coverServices.catalogProviders) ? [...coverServices.catalogProviders] : []
+  };
+}
 
 // Writes one structured log line for every terminal lookup or import event.
 function emitEvent(logger, event) {
@@ -132,9 +165,49 @@ async function runLookup({ request, response, next, logger, workflow, identifier
   }
 }
 
-export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = lookupMedia, coverLookup = null, logger = console } = {}) {
+export function createApp({
+  homebox,
+  bookLookup = lookupBook,
+  mediaLookup = lookupMedia,
+  coverLookup = null,
+  coverServices = null,
+  rateLimits = {},
+  logger = console
+} = {}) {
   const app = express();
   app.disable("x-powered-by");
+  app.use((_request, response, next) => {
+    response.set({
+      "Content-Security-Policy": CONTENT_SECURITY_POLICY,
+      "X-Content-Type-Options": "nosniff",
+      "X-Frame-Options": "DENY",
+      "Referrer-Policy": "no-referrer"
+    });
+    next();
+  });
+
+  const exposedCoverServices = normalizeCoverServices(coverLookup, coverServices);
+  const sharedLimiterOptions = {
+    ...(rateLimits.now ? { now: rateLimits.now } : {}),
+    ...(rateLimits.keyGenerator ? { keyGenerator: rateLimits.keyGenerator } : {})
+  };
+  const lookupLimiter = createRateLimiter({
+    windowMs: DEFAULT_RATE_LIMIT_WINDOW_MS,
+    max: DEFAULT_LOOKUP_RATE_LIMIT_MAX,
+    message: "Too many lookup requests. Try again shortly.",
+    ...sharedLimiterOptions,
+    ...(rateLimits.lookup ?? {})
+  });
+  const coverLimiter = createRateLimiter({
+    windowMs: DEFAULT_RATE_LIMIT_WINDOW_MS,
+    max: DEFAULT_COVER_RATE_LIMIT_MAX,
+    message: "Too many cover upload requests. Try again shortly.",
+    ...sharedLimiterOptions,
+    ...(rateLimits.cover ?? {})
+  });
+
+  // Rate-limit cover uploads before parsing large JSON image bodies.
+  app.post("/api/books/cover", coverLimiter);
   app.use(express.json({ limit: "6mb" }));
 
   app.get("/api/health", async (_request, response, next) => {
@@ -143,7 +216,10 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
       response.json({
         ok: true,
         homebox: { health: status.health, version: status.build?.version },
-        features: { coverLookup: Boolean(coverLookup) }
+        features: {
+          coverLookup: Boolean(coverLookup),
+          coverServices: exposedCoverServices
+        }
       });
     } catch (error) { next(error); }
   });
@@ -163,12 +239,12 @@ export function createApp({ homebox, bookLookup = lookupBook, mediaLookup = look
     } catch (error) { next(error); }
   });
 
-  app.get("/api/books/:isbn", async (request, response, next) => {
+  app.get("/api/books/:isbn", lookupLimiter, async (request, response, next) => {
     await runLookup({ request, response, next, logger, workflow: "book",
       identifier: () => normalizeIsbn(request.params.isbn), operation: async () => asBookCandidates(await bookLookup(request.params.isbn), request.params.isbn) });
   });
 
-  app.get("/api/lookup/:barcode", async (request, response, next) => {
+  app.get("/api/lookup/:barcode", lookupLimiter, async (request, response, next) => {
     const parsed = parseLookupIdentifier(request.params.barcode, { format: request.query.format });
     const isBook = parsed?.kind === "book";
     await runLookup({
@@ -265,5 +341,7 @@ export function createConfiguredApp(env = process.env) {
   const coverLookup = config.cover
     ? (image, barcode) => lookupBookCover(image, barcode, fetch, config.cover)
     : null;
-  return createApp({ homebox, bookLookup, mediaLookup, coverLookup });
+  const coverServices = activeCoverServices(config.cover);
+  const rateLimits = rateLimitConfig(env);
+  return createApp({ homebox, bookLookup, mediaLookup, coverLookup, coverServices, rateLimits });
 }

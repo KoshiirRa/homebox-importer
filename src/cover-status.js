@@ -58,3 +58,21 @@ export function createCoverContext({ isbn = "", identifierless = false } = {}) {
     identifierless: isIdentifierless
   });
 }
+
+function formatServiceList(services) {
+  const names = (Array.isArray(services) ? services : [])
+    .map(name => String(name ?? "").trim())
+    .filter(Boolean);
+  if (!names.length) return "";
+  if (names.length === 1) return names[0];
+  if (names.length === 2) return `${names[0]} and ${names[1]}`;
+  return `${names.slice(0, -1).join(", ")}, and ${names[names.length - 1]}`;
+}
+
+export function coverPrivacyNotice(coverServices = null) {
+  const processors = formatServiceList(coverServices?.imageProcessors);
+  const catalogs = formatServiceList(coverServices?.catalogProviders);
+  const imageDestination = processors || "the configured cover-recognition service(s)";
+  const catalogDestination = catalogs || "configured book catalog providers";
+  return `Take a clear photo of the front cover. The photo is sent to ${imageDestination} for cover recognition, and extracted text is searched on ${catalogDestination}. The importer does not store or log cover photos; external providers apply their own retention and data-use policies.`;
+}

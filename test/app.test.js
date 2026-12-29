@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { createApp } from "../src/app.js";
+import { CONTENT_SECURITY_POLICY, createApp, createConfiguredApp } from "../src/app.js";
 import { lookupBook } from "../src/books.js";
 import { HomeboxClient } from "../src/homebox.js";
 import { OperationalError } from "../src/operational-errors.js";
@@ -750,4 +750,192 @@ test("routes ISBN-10 with X, UPC-E, 978-prefix 12-digit UPCs, rejects noisy inpu
   assert.equal(spaRes.status, 200);
   const spaHtml = await spaRes.text();
   assert.match(spaHtml, /id="isbn"[^>]*inputmode="text"/);
+});
+
+test("sets browser security headers on HTML, static assets, API responses, and errors", async t => {
+  const homebox = { status: async () => ({ health: true, build: { version: "0.26.2" } }) };
+  const server = createApp({
+    homebox,
+    rateLimits: { lookup: { windowMs: 60_000, max: 1 } },
+    bookLookup: async () => [{ provider: "Test Books", isbn: "9780306406157", title: "Book", authors: [] }],
+    logger: { info: () => {}, error: () => {} }
+  }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // Exhaust lookup limit to also inspect headers on 429.
+  await fetch(`${base}/api/books/9780306406157`);
+
+  for (const [path, expectedStatus] of [
+    ["/", 200],
+    ["/labels.html", 200],
+    ["/styles.css", 200],
+    ["/api/health", 200],
+    ["/api/unknown", 404],
+    ["/api/books/9780306406157", 429]
+  ]) {
+    const response = await fetch(`${base}${path}`);
+    assert.equal(response.status, expectedStatus, path);
+    assert.equal(response.headers.get("content-security-policy"), CONTENT_SECURITY_POLICY, path);
+    assert.equal(response.headers.get("x-content-type-options"), "nosniff", path);
+    assert.equal(response.headers.get("x-frame-options"), "DENY", path);
+    assert.equal(response.headers.get("referrer-policy"), "no-referrer", path);
+    assert.equal(response.headers.get("x-powered-by"), null, path);
+  }
+
+  assert.match(CONTENT_SECURITY_POLICY, /default-src 'self'/);
+  assert.match(CONTENT_SECURITY_POLICY, /script-src 'self'/);
+  assert.match(CONTENT_SECURITY_POLICY, /img-src 'self' data: https:/);
+  assert.match(CONTENT_SECURITY_POLICY, /connect-src 'self'/);
+  assert.match(CONTENT_SECURITY_POLICY, /object-src 'none'/);
+  assert.match(CONTENT_SECURITY_POLICY, /frame-ancestors 'none'/);
+});
+
+test("/api/health reports active cover processors without exposing credentials", async t => {
+  const realFetch = globalThis.fetch;
+  const homeboxBase = "http://homebox.invalid";
+  const cases = [
+    {
+      name: "unconfigured",
+      env: { HOMEBOX_URL: homeboxBase, HOMEBOX_API_KEY: "hb-secret-none" },
+      coverLookup: false,
+      coverServices: { imageProcessors: [], catalogProviders: [] }
+    },
+    {
+      name: "vision only",
+      env: {
+        HOMEBOX_URL: homeboxBase,
+        HOMEBOX_API_KEY: "hb-secret-vision",
+        GOOGLE_CLOUD_VISION_API_KEY: "vision-secret-123"
+      },
+      coverLookup: true,
+      coverServices: {
+        imageProcessors: ["Google Cloud Vision"],
+        catalogProviders: ["Google Books", "Open Library"]
+      }
+    },
+    {
+      name: "gemini only",
+      env: {
+        HOMEBOX_URL: homeboxBase,
+        HOMEBOX_API_KEY: "hb-secret-gemini",
+        GEMINI_API_KEY: "gemini-secret-456"
+      },
+      coverLookup: true,
+      coverServices: {
+        imageProcessors: ["Google Gemini"],
+        catalogProviders: ["Google Books", "Open Library"]
+      }
+    },
+    {
+      name: "vision, gemini, and brave",
+      env: {
+        HOMEBOX_URL: homeboxBase,
+        HOMEBOX_API_KEY: "hb-secret-all",
+        GOOGLE_CLOUD_VISION_API_KEY: "vision-secret-789",
+        GEMINI_API_KEY: "gemini-secret-012",
+        BRAVE_SEARCH_API_KEY: "brave-secret-345"
+      },
+      coverLookup: true,
+      coverServices: {
+        imageProcessors: ["Google Cloud Vision", "Google Gemini"],
+        catalogProviders: ["Google Books", "Open Library", "Brave Search"]
+      }
+    }
+  ];
+
+  t.after(() => { globalThis.fetch = realFetch; });
+  globalThis.fetch = async (url, options) => {
+    if (String(url).startsWith(homeboxBase)) {
+      return Response.json({ health: true, build: { version: "0.26.2" } });
+    }
+    return realFetch(url, options);
+  };
+
+  for (const scenario of cases) {
+    const server = createConfiguredApp(scenario.env).listen(0, "127.0.0.1");
+    await new Promise(resolve => server.once("listening", resolve));
+    try {
+      const response = await realFetch(`http://127.0.0.1:${server.address().port}/api/health`);
+      assert.equal(response.status, 200, scenario.name);
+      const raw = await response.text();
+      const body = JSON.parse(raw);
+      assert.equal(body.features.coverLookup, scenario.coverLookup, scenario.name);
+      assert.deepEqual(body.features.coverServices, scenario.coverServices, scenario.name);
+      assert.doesNotMatch(raw, /secret-/i, scenario.name);
+    } finally {
+      await new Promise(resolve => server.close(resolve));
+    }
+  }
+});
+
+test("rate limits lookup and cover upload routes independently and recovers after window expiry", async t => {
+  let currentTime = 5_000_000;
+  let bookCalls = 0;
+  let coverCalls = 0;
+  const homebox = { status: async () => ({ health: true, build: { version: "0.26.2" } }) };
+  const bookLookup = async isbn => {
+    bookCalls += 1;
+    return [{ provider: "Test Books", isbn, title: "Rate Test Book", authors: [] }];
+  };
+  const coverLookup = async () => {
+    coverCalls += 1;
+    return { text: "Cover", matches: [{ provider: "Test Cover", isbn: "", title: "Cover Book", authors: [] }] };
+  };
+  const server = createApp({
+    homebox,
+    bookLookup,
+    coverLookup,
+    rateLimits: {
+      lookup: { windowMs: 30_000, max: 2 },
+      cover: { windowMs: 30_000, max: 1 },
+      now: () => currentTime
+    },
+    logger: { info: () => {}, error: () => {} }
+  }).listen(0, "127.0.0.1");
+  await new Promise(resolve => server.once("listening", resolve));
+  t.after(() => server.close());
+  const base = `http://127.0.0.1:${server.address().port}`;
+
+  // Two lookup calls across /api/lookup and /api/books share the lookup bucket.
+  const firstLookup = await fetch(`${base}/api/lookup/9780306406157`);
+  assert.equal(firstLookup.status, 200);
+  assert.equal(firstLookup.headers.get("x-ratelimit-limit"), "2");
+  assert.equal(firstLookup.headers.get("x-ratelimit-remaining"), "1");
+
+  const secondLookup = await fetch(`${base}/api/books/9780306406157`);
+  assert.equal(secondLookup.status, 200);
+  assert.equal(secondLookup.headers.get("x-ratelimit-remaining"), "0");
+
+  currentTime += 5_000;
+  const blockedLookup = await fetch(`${base}/api/lookup/9780306406157`);
+  assert.equal(blockedLookup.status, 429);
+  assert.equal(blockedLookup.headers.get("retry-after"), "25");
+  const blockedLookupBody = await blockedLookup.json();
+  assert.equal(blockedLookupBody.code, "rate_limited");
+  assert.equal(blockedLookupBody.retryAfterSeconds, 25);
+  assert.equal(bookCalls, 2);
+
+  // Cover upload uses its own tighter bucket even while lookup is limited.
+  const firstCover = await postJson(base, "/api/books/cover", { image: "data:image/jpeg;base64,aA==" });
+  assert.equal(firstCover.status, 200);
+  assert.equal(firstCover.headers.get("x-ratelimit-limit"), "1");
+  assert.equal(firstCover.headers.get("x-ratelimit-remaining"), "0");
+
+  const blockedCover = await postJson(base, "/api/books/cover", { image: "data:image/jpeg;base64,aA==" });
+  assert.equal(blockedCover.status, 429);
+  assert.equal(blockedCover.headers.get("retry-after"), "30");
+  assert.equal((await blockedCover.json()).code, "rate_limited");
+  assert.equal(coverCalls, 1);
+
+  // Health remains accessible while lookup and cover routes are rate-limited.
+  assert.equal((await fetch(`${base}/api/health`)).status, 200);
+
+  // Advancing past the window allows new lookup and cover calls.
+  currentTime += 30_000;
+  assert.equal((await fetch(`${base}/api/lookup/9780306406157`)).status, 200);
+  assert.equal((await postJson(base, "/api/books/cover", { image: "data:image/jpeg;base64,aA==" })).status, 200);
+  assert.equal(bookCalls, 3);
+  assert.equal(coverCalls, 2);
 });

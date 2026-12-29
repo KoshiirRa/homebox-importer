@@ -1,6 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { canScanCoverInstead, coverFallbackIdentifier, coverOutcome, createCoverContext, metadataSource } from "../src/cover-status.js";
+import {
+  canScanCoverInstead,
+  coverFallbackIdentifier,
+  coverOutcome,
+  coverPrivacyNotice,
+  createCoverContext,
+  metadataSource
+} from "../src/cover-status.js";
 
 test("cover outcome distinguishes unreadable photos", () => {
   const outcome = coverOutcome({ text: "", matches: [] });
@@ -63,4 +70,35 @@ test("cover context validates ISBNs, clears identifier-less ISBNs, and is immuta
 
   const identifierless = createCoverContext({ isbn: "9780306406157", identifierless: true });
   assert.deepEqual(identifierless, { isbn: "", identifierless: true });
+});
+
+test("cover privacy notice names active processors and catalog providers accurately", () => {
+  const visionOnly = coverPrivacyNotice({
+    imageProcessors: ["Google Cloud Vision"],
+    catalogProviders: ["Google Books", "Open Library"]
+  });
+  assert.match(visionOnly, /Google Cloud Vision/);
+  assert.doesNotMatch(visionOnly, /Gemini/);
+  assert.match(visionOnly, /Google Books and Open Library/);
+  assert.match(visionOnly, /own retention and data-use policies/);
+
+  const geminiOnly = coverPrivacyNotice({
+    imageProcessors: ["Google Gemini"],
+    catalogProviders: ["Google Books", "Open Library"]
+  });
+  assert.match(geminiOnly, /Google Gemini/);
+  assert.doesNotMatch(geminiOnly, /Google Cloud Vision/);
+
+  const allServices = coverPrivacyNotice({
+    imageProcessors: ["Google Cloud Vision", "Google Gemini"],
+    catalogProviders: ["Google Books", "Open Library", "Brave Search"]
+  });
+  assert.match(allServices, /Google Cloud Vision and Google Gemini/);
+  assert.match(allServices, /Google Books, Open Library, and Brave Search/);
+
+  const fallback = coverPrivacyNotice(null);
+  assert.match(fallback, /configured cover-recognition service\(s\)/);
+  assert.match(fallback, /configured book catalog providers/);
+  assert.doesNotMatch(fallback, /Google Cloud Vision/);
+  assert.doesNotMatch(fallback, /discarded/);
 });

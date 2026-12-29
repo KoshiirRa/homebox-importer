@@ -134,6 +134,7 @@ function matchesSelector(node, selector) {
   if (selector === "h3") return node.tagName === "H3";
   if (selector === "li") return node.tagName === "LI";
   if (selector === "input") return node.tagName === "INPUT";
+  if (selector === "img") return node.tagName === "IMG";
   return false;
 }
 
@@ -152,6 +153,7 @@ function createFakeEnvironment({ url = "http://importer.test/", fetchImpl, creat
     ["message", new FakeElement("p", "message")],
     ["box-view", new FakeElement("section", "box-view")],
     ["cover-fallback", new FakeElement("section", "cover-fallback")],
+    ["cover-privacy-notice", new FakeElement("p", "cover-privacy-notice")],
     ["cover-photo", new FakeElement("input", "cover-photo")],
     ["cover-status", new FakeElement("p", "cover-status")],
     ["cover-text", new FakeElement("details", "cover-text")],
@@ -816,4 +818,63 @@ test("opens editable book and item drafts when metadata providers are unavailabl
     assert.equal(app.state.getMatches()[0][field], barcode);
     assert.equal(app.state.getMatches()[0].provenance, "manual_after_provider_unavailable");
   }
+});
+
+test("sets referrerPolicy=no-referrer on cover images and updates cover privacy notice from /api/health", async () => {
+  const fetchImpl = async url => {
+    if (url === "/api/health") {
+      return jsonResponse({
+        ok: true,
+        homebox: { version: "0.26.2" },
+        features: {
+          coverLookup: true,
+          coverServices: {
+            imageProcessors: ["Google Gemini"],
+            catalogProviders: ["Google Books", "Open Library", "Brave Search"]
+          }
+        }
+      });
+    }
+    if (url === "/api/locations") return jsonResponse([]);
+    if (url === "/api/lookup/9780306406157") {
+      return jsonResponse([{
+        provider: "Google Books",
+        isbn: "9780306406157",
+        title: "Privacy Book",
+        authors: ["Author"],
+        coverUrl: "https://books.example.test/cover.jpg"
+      }]);
+    }
+    if (url === "/api/lookup/012345678905") {
+      return jsonResponse([{
+        provider: "UPCitemdb",
+        barcode: "012345678905",
+        title: "Privacy Item",
+        mediaType: "Item",
+        imageUrl: "https://media.example.test/thumb.jpg"
+      }]);
+    }
+    throw new Error(`Unexpected fetch: ${url}`);
+  };
+
+  const { app, byId } = createFakeEnvironment({ fetchImpl });
+  await app.ready;
+
+  const notice = byId.get("cover-privacy-notice").textContent;
+  assert.match(notice, /Google Gemini/);
+  assert.doesNotMatch(notice, /Google Cloud Vision/);
+  assert.match(notice, /Google Books, Open Library, and Brave Search/);
+  assert.match(notice, /own retention and data-use policies/);
+
+  byId.get("isbn").value = "9780306406157";
+  await app.lookup();
+  const bookImage = byId.get("results").querySelectorAll("img")[0];
+  assert.equal(bookImage.referrerPolicy, "no-referrer");
+  assert.equal(bookImage.src, "https://books.example.test/cover.jpg");
+
+  byId.get("isbn").value = "012345678905";
+  await app.lookup();
+  const itemImage = byId.get("results").querySelectorAll("img")[0];
+  assert.equal(itemImage.referrerPolicy, "no-referrer");
+  assert.equal(itemImage.src, "https://media.example.test/thumb.jpg");
 });
