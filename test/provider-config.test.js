@@ -3,7 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import { lookupBook } from "../src/books.js";
 import { lookupMedia } from "../src/media.js";
-import { APP_VERSION, providerConfig, USER_AGENT } from "../src/provider-config.js";
+import { activeCoverServices, APP_VERSION, providerConfig, USER_AGENT } from "../src/provider-config.js";
 
 const packageVersion = JSON.parse(readFileSync(new URL("../package.json", import.meta.url), "utf8")).version;
 
@@ -49,6 +49,37 @@ test("leaves cover scanning unconfigured without Vision or Gemini keys", () => {
   assert.equal(config.cover, null);
   assert.equal(config.homebox.baseUrl, "http://homebox:7745");
   assert.equal(providerConfig({ GOOGLE_CLOUD_VISION_API_KEY: "vision-key" }).cover.apiKey, "vision-key");
+});
+
+test("activeCoverServices reports only static names of enabled cover services without exposing keys", () => {
+  assert.deepEqual(activeCoverServices(null), { imageProcessors: [], catalogProviders: [] });
+
+  const visionOnly = activeCoverServices(providerConfig({
+    GOOGLE_CLOUD_VISION_API_KEY: "secret-vision-key"
+  }).cover);
+  assert.deepEqual(visionOnly, {
+    imageProcessors: ["Google Cloud Vision"],
+    catalogProviders: ["Google Books", "Open Library"]
+  });
+
+  const geminiOnly = activeCoverServices(providerConfig({
+    GEMINI_API_KEY: "secret-gemini-key"
+  }).cover);
+  assert.deepEqual(geminiOnly, {
+    imageProcessors: ["Google Gemini"],
+    catalogProviders: ["Google Books", "Open Library"]
+  });
+
+  const allServices = activeCoverServices(providerConfig({
+    GOOGLE_CLOUD_VISION_API_KEY: "secret-vision-key",
+    GEMINI_API_KEY: "secret-gemini-key",
+    BRAVE_SEARCH_API_KEY: "secret-brave-key"
+  }).cover);
+  assert.deepEqual(allServices, {
+    imageProcessors: ["Google Cloud Vision", "Google Gemini"],
+    catalogProviders: ["Google Books", "Open Library", "Brave Search"]
+  });
+  assert.doesNotMatch(JSON.stringify(allServices), /secret-/);
 });
 
 test("book and media providers send the shared User-Agent", async () => {

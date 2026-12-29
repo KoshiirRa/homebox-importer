@@ -39,7 +39,7 @@
     <section id="cover-fallback" class="panel cover-fallback" hidden>
       <p class="eyebrow">Book lookup fallback</p>
       <h2>Scan the cover</h2>
-      <p>Take a clear photo of the front cover. The image is sent to Google Cloud Vision for text recognition, then discarded.</p>
+      <p id="cover-privacy-notice">Take a clear photo of the front cover. The photo is sent to the configured cover-recognition service(s), and extracted text is searched on configured book catalog providers. The importer does not store or log cover photos; external providers apply their own retention and data-use policies.</p>
       <label for="cover-photo">Book cover photo</label>
       <input id="cover-photo" type="file" accept="image/jpeg,image/png,image/webp" capture="environment">
       <p id="cover-status" class="cover-status" role="status" aria-live="polite">Choose or take a clear cover photo to begin.</p>

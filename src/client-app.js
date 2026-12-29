@@ -1,7 +1,7 @@
 import { normalizeBarcodeFormat, parseLookupIdentifier } from "./barcode.js";
 import { isBookShaped, MEDIA_TYPES, toImportRequest } from "./candidate.js";
 import { buildManualDraftItem, createClientState, createRequestCoordinator, destinationFromQr } from "./client-state.js";
-import { canScanCoverInstead, coverOutcome, metadataSource } from "./cover-status.js";
+import { canScanCoverInstead, coverOutcome, coverPrivacyNotice, metadataSource } from "./cover-status.js";
 import { createImportSubmissionGuard, parseStrictQuantityInput, partialImportMessage } from "./import-submission.js";
 
 const DEFAULT_COVER_PROMPT = "Choose or take a clear cover photo to begin.";
@@ -40,6 +40,7 @@ export function initClient({
     video: doc.querySelector("#scanner-video"), results: doc.querySelector("#results"),
     message: doc.querySelector("#message"), boxView: doc.querySelector("#box-view"),
     coverFallback: doc.querySelector("#cover-fallback"), coverPhoto: doc.querySelector("#cover-photo"),
+    coverPrivacyNotice: doc.querySelector("#cover-privacy-notice"),
     coverStatus: doc.querySelector("#cover-status"), coverText: doc.querySelector("#cover-text"),
     coverTextValue: doc.querySelector("#cover-text-value")
   };
@@ -168,6 +169,7 @@ export function initClient({
       card.className = "book-card";
       const image = imageUrl ? doc.createElement("img") : doc.createElement("div");
       if (imageUrl) {
+        image.referrerPolicy = "no-referrer";
         image.src = imageUrl;
         image.alt = "";
       } else {
@@ -668,6 +670,9 @@ export function initClient({
     .then(([health, locations]) => {
       elements.status.textContent = `Connected to HomeBox ${health.homebox.version ?? ""}`;
       coverLookupAvailable = Boolean(health.features?.coverLookup);
+      if (elements.coverPrivacyNotice) {
+        elements.coverPrivacyNotice.textContent = coverPrivacyNotice(health.features?.coverServices);
+      }
       renderLocations(locations);
       const destinationId = new URLSearchParams(win.location.search).get("destination");
       if (destinationId) {

@@ -15,8 +15,11 @@ services:
       GEMINI_API_KEY: ${GEMINI_API_KEY:-}
       GEMINI_MODEL: ${GEMINI_MODEL:-gemini-2.5-flash}
       PORT: 8080
+    # Bound to loopback by default so direct network access cannot bypass an
+    # authenticated HTTPS reverse proxy. If your reverse proxy runs in Docker,
+    # remove `ports` and attach this service to the proxy's private network.
     ports:
-      - "3101:8080"
+      - "127.0.0.1:3101:8080"
     logging:
       driver: json-file
       options:

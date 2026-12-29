@@ -8,8 +8,9 @@ Do not open a public issue containing credentials, private hostnames, inventory 
 
 - Create a dedicated HomeBox API key for this application.
 - Keep the API key in a protected environment file or secret manager.
-- Put the browser-facing application behind HTTPS; camera access generally requires a secure context.
-- Restrict direct access to HomeBox and the importer using the homelab's existing authentication and reverse-proxy controls.
+- HomeBox Importer has no built-in application authentication and acts with its configured `HOMEBOX_API_KEY` for every caller. Put every route behind an authenticated HTTPS reverse proxy; camera access also requires a secure context.
+- Do not publish the container port on all host interfaces (`0.0.0.0`). Bind to `127.0.0.1` for a same-host reverse proxy (the default in `compose.example.yml`) or omit `ports` and attach the container only to a private proxy network, then verify that direct unauthenticated access is blocked.
+- Built-in rate limiting on metadata lookup and cover-upload routes mitigates bursts and provider quota exhaustion, but does not replace reverse-proxy authentication.
 - Rotate keys immediately if they appear in logs, shell history, screenshots, Compose files committed to Git, or support messages.
 - Back up HomeBox independently; this application is not a backup system.
 

@@ -24,6 +24,9 @@ release history and upgrade notes.
 | `GEMINI_API_KEY` | no | none | Enables structured, AI-assisted book-cover metadata extraction |
 | `GEMINI_MODEL` | no | `gemini-2.5-flash` | Gemini model used for cover extraction |
 | `PORT` | no | `8080` | Importer listening port |
+| `RATE_LIMIT_WINDOW_MS` | no | `60000` | Fixed rate-limit window duration in milliseconds |
+| `RATE_LIMIT_LOOKUP_MAX` | no | `60` | Maximum barcode/ISBN lookup requests per client per window |
+| `RATE_LIMIT_COVER_MAX` | no | `10` | Maximum cover-photo upload requests per client per window |
 
 Do not use a personal login token. In HomeBox, create a dedicated API key for the importer and inject it as a Docker secret or protected environment value.
 
@@ -40,6 +43,19 @@ npm start
 Open `http://localhost:8080`. Camera scanning requires a secure context; use HTTPS through the reverse proxy on a phone. Manual ISBN entry works over plain HTTP.
 
 ## Install with Docker Compose
+
+> **Security warning — put behind an authenticated HTTPS reverse proxy:**
+> HomeBox Importer has **no built-in authentication** and uses its configured
+> `HOMEBOX_API_KEY` for every request. Anyone who can reach the importer port
+> can list HomeBox locations and box contents, create HomeBox inventory
+> records, and consume configured provider quotas (such as Vision, Gemini, and
+> Brave Search). Both Compose examples bind port `3101` to `127.0.0.1`
+> (loopback only) by default so direct network access cannot bypass a same-host
+> reverse proxy. If your reverse proxy runs in Docker, remove `ports` and
+> attach the container only to the proxy's private network, then verify that
+> direct unauthenticated access to the port is blocked. Built-in rate limiting
+> on lookup and cover-upload routes protects against bursts and quota
+> exhaustion, but is not a substitute for authentication.
 
 Add this service to the same Compose project as HomeBox:
 
@@ -62,7 +78,7 @@ Add this service to the same Compose project as HomeBox:
     depends_on:
       - homebox
     ports:
-      - "3101:8080"
+      - "127.0.0.1:3101:8080"
 ```
 
 The `HOMEBOX_IMPORTER_API_KEY` value belongs in a protected `.env` file or secret manager and must not be committed.

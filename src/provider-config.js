@@ -35,3 +35,16 @@ export function providerConfig(env = process.env) {
       : null
   };
 }
+
+// Exposes only static service names for UI disclosure; key values are never returned.
+export function activeCoverServices(coverConfig) {
+  if (!coverConfig) {
+    return { imageProcessors: [], catalogProviders: [] };
+  }
+  const imageProcessors = [];
+  if (coverConfig.apiKey) imageProcessors.push("Google Cloud Vision");
+  if (coverConfig.geminiApiKey) imageProcessors.push("Google Gemini");
+  const catalogProviders = ["Google Books", "Open Library"];
+  if (coverConfig.braveSearchApiKey) catalogProviders.push("Brave Search");
+  return { imageProcessors, catalogProviders };
+}
