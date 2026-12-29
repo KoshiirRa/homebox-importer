@@ -13,13 +13,14 @@
     <header>
       <p class="eyebrow">Storage inventory</p>
       <h1>Scan it into the right box.</h1>
-      <p id="status">Connecting to HomeBox…</p>
+      <p id="status" role="status">Connecting to HomeBox…</p>
+      <button id="retry-connection" class="secondary" type="button" hidden>Retry connection</button>
       <p><a href="/labels.html">Create printable box labels</a></p>
     </header>
 
     <section class="panel">
       <label for="location">Destination box or location</label>
-      <select id="location"><option value="">Loading locations…</option></select>
+      <select id="location" disabled><option value="">Loading locations…</option></select>
       <button id="scan-container" class="secondary" type="button">Scan container QR</button>
 
       <label for="isbn">UPC, EAN, or ISBN barcode</label>
@@ -50,7 +51,8 @@
       <p class="field-help">You will review possible matches before anything is added to HomeBox.</p>
     </section>
 
-    <section id="box-view" class="panel box-view" aria-live="polite" hidden></section>
+    <p id="box-status" class="visually-hidden" role="status"></p>
+    <section id="box-view" class="panel box-view" hidden></section>
     <section id="results" aria-label="Inventory matches"></section>
   </main>
   <script src="/app.js" defer></script>

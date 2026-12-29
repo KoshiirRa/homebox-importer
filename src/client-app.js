@@ -34,7 +34,8 @@ export function initClient({
   FileReaderImpl = globalThis.FileReader
 } = {}) {
   const elements = {
-    status: doc.querySelector("#status"), location: doc.querySelector("#location"),
+    status: doc.querySelector("#status"), retry: doc.querySelector("#retry-connection"),
+    boxStatus: doc.querySelector("#box-status"), location: doc.querySelector("#location"),
     barcode: doc.querySelector("#isbn"), lookup: doc.querySelector("#lookup"),
     scanContainer: doc.querySelector("#scan-container"), scan: doc.querySelector("#scan"), noIsbn: doc.querySelector("#no-isbn"), stop: doc.querySelector("#stop"),
     video: doc.querySelector("#scanner-video"), results: doc.querySelector("#results"),
@@ -47,6 +48,7 @@ export function initClient({
 
   let scannerControls;
   let coverLookupAvailable = false;
+  let validationId = 0;
   const state = createClientState();
   const boxRequests = createRequestCoordinator();
   const workflowRequests = createRequestCoordinator();
@@ -99,7 +101,7 @@ export function initClient({
   }
 
   function renderLocations(locations) {
-    const sorted = [...locations].sort((a, b) => a.name.localeCompare(b.name));
+    const sorted = [...locations].sort((a, b) => (a.path || a.name).localeCompare(b.path || b.name));
     elements.location.innerHTML = '<option value="">Choose a box or location…</option>';
     for (const location of sorted) {
       const option = doc.createElement("option");
@@ -123,6 +125,7 @@ export function initClient({
       state.setDestinationId("");
       elements.location.value = "";
       syncDestinationUrl("");
+      elements.boxStatus.textContent = "";
       elements.boxView.hidden = true;
       elements.boxView.replaceChildren();
       return true;
@@ -157,7 +160,8 @@ export function initClient({
     coverMessage("The barcode result was set aside. Choose or take a clear cover photo.");
     showRecognizedCoverText();
     message("Incorrect barcode result set aside. Scan the cover or complete the manual entry below.");
-    elements.coverFallback.scrollIntoView?.({ behavior: "smooth", block: "start" });
+    const reducedMotion = win.matchMedia?.("(prefers-reduced-motion: reduce)").matches;
+    elements.coverFallback.scrollIntoView?.({ behavior: reducedMotion ? "auto" : "smooth", block: "start" });
   }
 
   function renderMatches() {
@@ -182,8 +186,12 @@ export function initClient({
       byline.className = "byline";
       const metadata = doc.createElement("p");
       metadata.className = "details";
+      const button = doc.createElement("button");
       const describe = () => {
         heading.textContent = item.subtitle ? `${item.title}: ${item.subtitle}` : item.title;
+        button.setAttribute("aria-label", heading.textContent
+          ? `Add to selected box: ${heading.textContent}`
+          : "Add to selected box");
         const creators = item.authors || item.creators || [];
         byline.textContent = creators.join(", ") || item.manufacturer || item.mediaType || "Item";
         metadata.textContent = [item.mediaType || "Book", item.publisher || item.manufacturer, item.publishedDate || item.releaseDate, identifier].filter(Boolean).join(" · ");
@@ -195,21 +203,19 @@ export function initClient({
       source.textContent = metadataSource(item.provider);
       const actions = doc.createElement("div");
       actions.className = "match-actions";
-      const button = doc.createElement("button");
       button.type = "button";
       button.dataset.importAction = "true";
       button.dataset.defaultLabel = "Add to selected box";
       button.textContent = button.dataset.defaultLabel;
       button.disabled = importGuard.isInFlight();
-      const { editor, titleInput, quantityRow, quantityInput } = buildMatchEditor(item, describe);
+      const { editor, titleError, quantityRow, quantityInput, quantityError } = buildMatchEditor(item, describe);
       button.addEventListener("click", () => {
         if (importGuard.isInFlight()) return;
         if (!item.title) {
           editor.open = true;
-          titleInput.focus();
-          return message("Enter a title before adding it.", "error");
+          return titleError("Enter a title before adding it.");
         }
-        if (!applyQuantity(item, quantityInput)) return;
+        if (!applyQuantity(item, quantityInput, quantityError)) return;
         importMatch(index, button);
       });
       actions.append(button);
@@ -227,8 +233,9 @@ export function initClient({
     });
   }
 
-  async function renderBoxContents(id) {
+  async function renderBoxContents(id, { announce = true } = {}) {
     const { id: requestId, signal } = boxRequests.start();
+    elements.boxStatus.textContent = "";
     elements.boxView.hidden = false;
     elements.boxView.replaceChildren();
     const loading = doc.createElement("p");
@@ -244,7 +251,9 @@ export function initClient({
       const heading = doc.createElement("h2");
       heading.textContent = box.name;
       const summary = doc.createElement("p");
-      summary.textContent = [box.assetId, `${items.length} direct item${items.length === 1 ? "" : "s"}`].filter(Boolean).join(" · ");
+      const count = `${items.length} direct item${items.length === 1 ? "" : "s"}`;
+      summary.textContent = [box.assetId, count].filter(Boolean).join(" · ");
+      if (announce) elements.boxStatus.textContent = `${box.name} contains ${count}.`;
       elements.boxView.append(eyebrow, heading, summary);
       if (items.length) {
         const list = doc.createElement("ul");
@@ -282,6 +291,7 @@ export function initClient({
       const failure = doc.createElement("p");
       failure.textContent = `Unable to load box contents: ${error.message}`;
       elements.boxView.append(failure);
+      elements.boxStatus.textContent = failure.textContent;
     }
   }
 
@@ -334,11 +344,30 @@ export function initClient({
     return input;
   }
 
-  function applyQuantity(item, input) {
+  function validationError(container, input) {
+    const error = doc.createElement("p");
+    error.id = `field-error-${++validationId}`;
+    error.className = "field-error";
+    error.hidden = true;
+    container.append(error);
+    input.addEventListener("input", () => {
+      error.hidden = true;
+      input.removeAttribute("aria-invalid");
+      input.removeAttribute("aria-describedby");
+    });
+    return text => {
+      error.textContent = text;
+      error.hidden = false;
+      input.setAttribute("aria-invalid", "true");
+      input.setAttribute("aria-describedby", error.id);
+      input.focus();
+    };
+  }
+
+  function applyQuantity(item, input, showError) {
     const parsed = parseStrictQuantityInput(input.value);
     if (!parsed.ok) {
-      input.focus();
-      message(parsed.error, "error");
+      showError(parsed.error);
       return false;
     }
     item.quantity = parsed.value;
@@ -358,7 +387,7 @@ export function initClient({
     const bookShaped = isBookShaped(item);
     // Saving a book record as another type needs an identifier to keep as its barcode.
     if (!bookShaped || item.lookupIdentifier || item.isbn) addTypeField(editor, item, onChange);
-    const titleInput = field("Title", "title");
+    const titleError = validationError(editor, field("Title", "title"));
     if (bookShaped) {
       field("Subtitle", "subtitle");
       addListField(editor, "Author(s), separated by commas", item, "authors", onChange);
@@ -372,7 +401,8 @@ export function initClient({
     }
     const quantityRow = doc.createElement("div");
     const quantityInput = addQuantityField(quantityRow, item);
-    return { editor, titleInput, quantityRow, quantityInput };
+    const quantityError = validationError(quantityRow, quantityInput);
+    return { editor, titleError, quantityRow, quantityInput, quantityError };
   }
 
   function renderManualDraft(barcode, isBook = false, draft = null, provenance = "manual_after_no_match", { append = false, focus = true } = {}) {
@@ -403,6 +433,7 @@ export function initClient({
       fields.append(suggestion);
     }
     const titleInput = addTextField(fields, draft ? "Title (cover suggestion)" : "Title", item.title, value => { item.title = value.trim(); }, true);
+    const titleError = validationError(fields, titleInput);
     if (isBook) {
       addTextField(fields, draft ? "Subtitle (cover suggestion)" : "Subtitle", item.subtitle, value => { item.subtitle = value.trim(); });
       addTextField(fields, draft ? "Author(s), separated by commas (cover suggestion)" : "Author(s), separated by commas", item.authors.join(", "), value => {
@@ -420,6 +451,7 @@ export function initClient({
       addTextField(fields, "Publisher or manufacturer", "", value => { item.manufacturer = value.trim(); });
     }
     const quantityInput = addQuantityField(fields, item);
+    const quantityError = validationError(fields, quantityInput);
     const button = doc.createElement("button");
     button.type = "button";
     button.dataset.importAction = "true";
@@ -429,10 +461,9 @@ export function initClient({
     button.addEventListener("click", () => {
       if (importGuard.isInFlight()) return;
       if (!item.title) {
-        titleInput.focus();
-        return message(`Enter the ${isBook ? "book" : "item"} title before adding it.`, "error");
+        return titleError(`Enter the ${isBook ? "book" : "item"} title before adding it.`);
       }
-      if (!applyQuantity(item, quantityInput)) return;
+      if (!applyQuantity(item, quantityInput, quantityError)) return;
       importMatch(matchIndex, button);
     });
     fields.append(button);
@@ -586,9 +617,10 @@ export function initClient({
         message(`Added “${entity.name}” to HomeBox.`, "success");
         if (state.shouldResetAfterImport(submittedDraftId)) {
           resetWorkflow({ clearBarcode: true, cancelInFlight: true });
+          elements.barcode.focus();
         }
         if ((state.getDestinationId() || elements.location.value) === destinationId) {
-          renderBoxContents(destinationId);
+          renderBoxContents(destinationId, { announce: false });
         }
       } catch (error) { message(error.message, "error"); }
     }, {
@@ -666,22 +698,64 @@ export function initClient({
   elements.coverPhoto.addEventListener("change", () => lookupCover(elements.coverPhoto.files[0]));
   elements.barcode.addEventListener("keydown", event => { if (event.key === "Enter") lookup(); });
 
-  const ready = Promise.all([jsonRequest("/api/health"), jsonRequest("/api/locations")])
-    .then(([health, locations]) => {
-      elements.status.textContent = `Connected to HomeBox ${health.homebox.version ?? ""}`;
+  let connectionCheck;
+  let version;
+  let locationsLoaded = false;
+  const isOffline = () => win.navigator?.onLine === false;
+
+  function showOffline() {
+    elements.status.textContent = "You are offline. Reconnect to reach HomeBox.";
+    if (!locationsLoaded) elements.location.options[0].textContent = "Destinations unavailable";
+    elements.retry.hidden = false;
+  }
+
+  function connect() {
+    if (isOffline()) {
+      showOffline();
+      return Promise.resolve();
+    }
+    if (connectionCheck) return connectionCheck;
+
+    elements.status.textContent = "Connecting to HomeBox…";
+    elements.retry.disabled = true;
+    if (!locationsLoaded) elements.location.options[0].textContent = "Loading locations…";
+    const healthRequest = jsonRequest("/api/health").then(health => {
+      version = health.homebox.version ?? "";
       coverLookupAvailable = Boolean(health.features?.coverLookup);
       if (elements.coverPrivacyNotice) {
         elements.coverPrivacyNotice.textContent = coverPrivacyNotice(health.features?.coverServices);
       }
-      renderLocations(locations);
-      const destinationId = new URLSearchParams(win.location.search).get("destination");
-      if (destinationId) {
-        selectDestination(destinationId, { source: "deep-link" });
-      }
-    }).catch(error => {
-      elements.status.textContent = "HomeBox connection needs attention";
-      message(error.message, "error");
     });
+    const locationsRequest = locationsLoaded ? null : jsonRequest("/api/locations").then(locations => {
+      renderLocations(locations);
+      locationsLoaded = true;
+      elements.location.disabled = false;
+      const destinationId = new URLSearchParams(win.location.search).get("destination");
+      if (destinationId) selectDestination(destinationId, { source: "deep-link" });
+    });
+    connectionCheck = Promise.allSettled([healthRequest, locationsRequest]).then(([health, locations]) => {
+      connectionCheck = null;
+      elements.retry.disabled = false;
+      if (isOffline()) {
+        showOffline();
+      } else if (health.status === "rejected" || locations.status === "rejected") {
+        if (!locationsLoaded) elements.location.options[0].textContent = "Destinations unavailable";
+        elements.status.textContent = health.status === "rejected"
+          ? "Could not connect to HomeBox. Retry to check the connection."
+          : "Could not load HomeBox destinations. Retry to load them.";
+        elements.retry.hidden = false;
+      } else {
+        elements.status.textContent = `Connected to HomeBox ${version}`.trimEnd();
+        elements.retry.hidden = true;
+      }
+    });
+    return connectionCheck;
+  }
+
+  elements.retry.addEventListener("click", connect);
+  win.addEventListener("offline", showOffline);
+  win.addEventListener("online", connect);
+  const ready = connect();
 
   return {
     ready,
